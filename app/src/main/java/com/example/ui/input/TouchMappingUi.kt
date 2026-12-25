@@ -398,7 +398,7 @@ fun TouchMappingEditorDialog(
   var draft by remember(initialProfile) { mutableStateOf(initialProfile) }
   var selectedTarget by remember { mutableStateOf("wasd") } // "wasd", "camera", or button id
 
-  val selectedButton = draft.buttons.firstOrNull { it.id == selectedTarget }
+  val selectedButton: TouchButtonMapping? = draft.buttons.firstOrNull { it.id == selectedTarget }
 
   Dialog(
     onDismissRequest = onDismiss,
@@ -718,7 +718,9 @@ fun TouchMappingEditorDialog(
                   horizontalArrangement = Arrangement.spacedBy(6.dp),
                   verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
-                  TouchMappingDefaults.quickPresetTriggers.forEach { (type, code) ->
+                  TouchMappingDefaults.quickPresetTriggers.forEach { preset: Pair<TouchTriggerType, Int> ->
+                    val type = preset.first
+                    val code = preset.second
                     val isCurrent = selectedButton.triggerType == type && selectedButton.triggerCode == code
                     FilterChip(
                       selected = isCurrent,
