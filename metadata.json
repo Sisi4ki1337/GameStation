@@ -1,0 +1,6 @@
+{
+  "name": "GameStation",
+  "description": "Dual-role Android Host and Client application for local network device discovery, encrypted connection, remote app browsing, and app launching.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
