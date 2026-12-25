@@ -5,6 +5,7 @@ import android.content.Context
 import android.os.Build
 import android.view.KeyEvent
 import android.view.MotionEvent
+import android.view.PointerIcon
 import android.view.WindowManager
 import android.widget.FrameLayout
 import androidx.activity.compose.BackHandler
@@ -30,6 +31,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.FullscreenExit
+import androidx.compose.material.icons.filled.Gamepad
 import androidx.compose.material.icons.filled.Keyboard
 import androidx.compose.material.icons.filled.Mouse
 import androidx.compose.material.icons.filled.RestartAlt
@@ -65,11 +67,13 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import com.example.core.input.TouchMappingProfile
 import com.example.core.model.InputDeviceStatus
 import com.example.core.model.RemoteHostInputStatus
 import com.example.core.model.StreamConfig
 import com.example.core.model.StreamResolution
 import com.example.core.model.StreamStats
+import com.example.ui.input.TouchMappingOverlayPreview
 import com.example.ui.theme.AmberWarn
 import com.example.ui.theme.CrimsonContainer
 import com.example.ui.theme.CrimsonError
@@ -274,7 +278,14 @@ fun StreamTelemetryBadges(
       false -> "SW"
       null -> "Codec"
     }
-    "$hwPrefix: ${stats.codecName.take(20)}"
+    val mimePart = if (stats.codecMimeType.isNotBlank() &&
+      !stats.codecName.contains(stats.codecMimeType, ignoreCase = true)
+    ) {
+      " (${stats.codecMimeType})"
+    } else {
+      ""
+    }
+    "$hwPrefix: ${stats.codecName.take(20)}$mimePart"
   } else {
     null
   }
@@ -301,8 +312,13 @@ fun StreamTelemetryBadges(
         textColor = ElectricCyan,
         containerColor = ElectricCyanContainer,
       )
+      val bitrateText = if (stats.targetBitrateKbps > 0) {
+        "${formatBitrate(stats.bitrateKbps)} / ${formatBitrate(stats.targetBitrateKbps)}"
+      } else {
+        formatBitrate(stats.bitrateKbps)
+      }
       StatChip(
-        label = formatBitrate(stats.bitrateKbps),
+        label = bitrateText,
         textColor = TextPrimary,
         containerColor = ObsidianSurfaceHigh,
       )
@@ -321,6 +337,13 @@ fun StreamTelemetryBadges(
         textColor = if (stats.packetLossPercent > 2.0) CrimsonError else TextSecondary,
         containerColor = ObsidianSurfaceHigh,
       )
+      if (stats.jitterMs != null) {
+        StatChip(
+          label = String.format("Jitter: %.1f мс", stats.jitterMs),
+          textColor = TextSecondary,
+          containerColor = ObsidianSurfaceHigh,
+        )
+      }
       if (stats.processingTimeMs != null) {
         StatChip(
           label = String.format("Кодек: %.1f мс", stats.processingTimeMs),
@@ -331,6 +354,27 @@ fun StreamTelemetryBadges(
       if (stats.jitterBufferDelayMs != null) {
         StatChip(
           label = String.format("Буфер: %.1f мс", stats.jitterBufferDelayMs),
+          textColor = if (stats.jitterBufferDelayMs > 60.0) AmberWarn else TextSecondary,
+          containerColor = ObsidianSurfaceHigh,
+        )
+      }
+      if (stats.framesDropped > 0L) {
+        StatChip(
+          label = "Дропы: ${stats.framesDropped}",
+          textColor = AmberWarn,
+          containerColor = ObsidianSurfaceHigh,
+        )
+      }
+      if (stats.freezeCount > 0L) {
+        StatChip(
+          label = "Фризы: ${stats.freezeCount} (${stats.freezeDurationMs} мс)",
+          textColor = CrimsonError,
+          containerColor = ObsidianSurfaceHigh,
+        )
+      }
+      if (stats.nackCount > 0L || stats.pliCount > 0L) {
+        StatChip(
+          label = "NACK:${stats.nackCount} PLI:${stats.pliCount}",
           textColor = TextSecondary,
           containerColor = ObsidianSurfaceHigh,
         )
@@ -346,13 +390,27 @@ fun StreamTelemetryBadges(
           containerColor = ObsidianSurfaceHigh,
         )
       }
+      val iceText = if (stats.candidateType.isNotBlank()) {
+        "ICE: ${stats.iceState} (${stats.candidateType})"
+      } else {
+        "ICE: ${stats.iceState}"
+      }
       StatChip(
-        label = "ICE: ${stats.iceState}",
+        label = iceText,
         textColor = if (stats.iceState == "CONNECTED" || stats.iceState == "COMPLETED") EmeraldPulse else TextSecondary,
         containerColor = ObsidianSurfaceHigh,
       )
     }
 
+    if (stats.qualityLimitationReason.isNotBlank() &&
+      !stats.qualityLimitationReason.equals("none", ignoreCase = true)
+    ) {
+      Text(
+        text = "Ограничение кодера: ${stats.qualityLimitationReason}",
+        style = MaterialTheme.typography.labelSmall,
+        color = AmberWarn,
+      )
+    }
     if (stats.adaptiveNote.isNotBlank()) {
       Text(
         text = stats.adaptiveNote,
@@ -386,12 +444,26 @@ private fun StatChip(
 private class RemoteInputSurfaceContainer(context: Context) : FrameLayout(context) {
   var onMotionEvent: ((MotionEvent, Int, Int) -> Boolean)? = null
   var onKeyDispatch: ((KeyEvent) -> Boolean)? = null
+  var onSystemPointerCaptureChanged: ((Boolean) -> Unit)? = null
+  var onWindowFocusLost: (() -> Unit)? = null
   var renderer: SurfaceViewRenderer? = null
 
   init {
     isFocusable = true
     isFocusableInTouchMode = true
     descendantFocusability = FOCUS_BEFORE_DESCENDANTS
+  }
+
+  fun applyCursorVisibility(hidden: Boolean) {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+      val icon = if (hidden) {
+        PointerIcon.getSystemIcon(context, PointerIcon.TYPE_NULL)
+      } else {
+        PointerIcon.getSystemIcon(context, PointerIcon.TYPE_DEFAULT)
+      }
+      pointerIcon = icon
+      renderer?.pointerIcon = icon
+    }
   }
 
   override fun onGenericMotionEvent(event: MotionEvent): Boolean {
@@ -418,6 +490,20 @@ private class RemoteInputSurfaceContainer(context: Context) : FrameLayout(contex
     return super.onCapturedPointerEvent(event)
   }
 
+  override fun onPointerCaptureChange(hasCapture: Boolean) {
+    super.onPointerCaptureChange(hasCapture)
+    applyCursorVisibility(hasCapture)
+    onSystemPointerCaptureChanged?.invoke(hasCapture)
+  }
+
+  override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
+    super.onWindowFocusChanged(hasWindowFocus)
+    if (!hasWindowFocus) {
+      applyCursorVisibility(false)
+      onWindowFocusLost?.invoke()
+    }
+  }
+
   override fun dispatchKeyEvent(event: KeyEvent): Boolean {
     if (onKeyDispatch?.invoke(event) == true) {
       return true
@@ -435,6 +521,8 @@ fun WebRtcVideoSurface(
   pointerCaptureEnabled: Boolean = false,
   onMotionEvent: ((MotionEvent, Int, Int) -> Boolean)? = null,
   onKeyEvent: ((KeyEvent) -> Boolean)? = null,
+  onSystemPointerCaptureChanged: ((Boolean) -> Unit)? = null,
+  onWindowFocusLost: (() -> Unit)? = null,
 ) {
   val containerRef = remember { mutableStateOf<RemoteInputSurfaceContainer?>(null) }
 
@@ -452,17 +540,23 @@ fun WebRtcVideoSurface(
 
   DisposableEffect(pointerCaptureEnabled, enableInputCapture, containerRef.value) {
     val view = containerRef.value
-    if (view != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-      if (enableInputCapture && pointerCaptureEnabled) {
-        view.requestFocus()
-        runCatching { view.requestPointerCapture() }
-      } else if (view.hasPointerCapture()) {
-        runCatching { view.releasePointerCapture() }
+    if (view != null) {
+      view.applyCursorVisibility(enableInputCapture && pointerCaptureEnabled)
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        if (enableInputCapture && pointerCaptureEnabled) {
+          view.requestFocus()
+          runCatching { view.requestPointerCapture() }
+        } else if (view.hasPointerCapture()) {
+          runCatching { view.releasePointerCapture() }
+        }
       }
     }
     onDispose {
-      if (view != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && view.hasPointerCapture()) {
-        runCatching { view.releasePointerCapture() }
+      if (view != null) {
+        view.applyCursorVisibility(false)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && view.hasPointerCapture()) {
+          runCatching { view.releasePointerCapture() }
+        }
       }
     }
   }
@@ -502,6 +596,9 @@ fun WebRtcVideoSurface(
         )
         this.onMotionEvent = if (enableInputCapture) onMotionEvent else null
         this.onKeyDispatch = if (enableInputCapture) onKeyEvent else null
+        this.onSystemPointerCaptureChanged = onSystemPointerCaptureChanged
+        this.onWindowFocusLost = onWindowFocusLost
+        applyCursorVisibility(enableInputCapture && pointerCaptureEnabled)
         if (enableInputCapture) {
           requestFocus()
         }
@@ -511,6 +608,9 @@ fun WebRtcVideoSurface(
     update = { container ->
       container.onMotionEvent = if (enableInputCapture) onMotionEvent else null
       container.onKeyDispatch = if (enableInputCapture) onKeyEvent else null
+      container.onSystemPointerCaptureChanged = onSystemPointerCaptureChanged
+      container.onWindowFocusLost = onWindowFocusLost
+      container.applyCursorVisibility(enableInputCapture && pointerCaptureEnabled)
       if (containerRef.value !== container) {
         containerRef.value = container
       }
@@ -530,8 +630,13 @@ fun FullscreenStreamOverlay(
   remoteHostInputStatus: RemoteHostInputStatus = RemoteHostInputStatus(),
   inputForwardingEnabled: Boolean = true,
   pointerCaptureEnabled: Boolean = false,
+  touchMappingEnabled: Boolean = false,
+  activeTouchProfile: TouchMappingProfile? = null,
   onToggleInputForwarding: (Boolean) -> Unit = {},
   onTogglePointerCapture: (Boolean) -> Unit = {},
+  onSystemPointerCaptureChanged: (Boolean) -> Unit = {},
+  onWindowFocusLost: () -> Unit = {},
+  onOpenTouchEditor: () -> Unit = {},
   onResetInputState: () -> Unit = {},
   onMotionEvent: (MotionEvent, Int, Int) -> Boolean = { _, _, _ -> false },
   onKeyEvent: (KeyEvent) -> Boolean = { false },
@@ -543,6 +648,7 @@ fun FullscreenStreamOverlay(
   var showHud by remember { mutableStateOf(true) }
 
   BackHandler {
+    onTogglePointerCapture(false)
     onResetInputState()
     onExitFullscreen()
   }
@@ -557,6 +663,7 @@ fun FullscreenStreamOverlay(
       controller.hide(WindowInsetsCompat.Type.systemBars())
     }
     onDispose {
+      onTogglePointerCapture(false)
       onResetInputState()
       if (window != null) {
         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -579,8 +686,51 @@ fun FullscreenStreamOverlay(
       pointerCaptureEnabled = pointerCaptureEnabled,
       onMotionEvent = onMotionEvent,
       onKeyEvent = onKeyEvent,
+      onSystemPointerCaptureChanged = onSystemPointerCaptureChanged,
+      onWindowFocusLost = onWindowFocusLost,
       modifier = Modifier.fillMaxSize(),
     )
+
+    if (touchMappingEnabled && activeTouchProfile != null) {
+      TouchMappingOverlayPreview(
+        profile = activeTouchProfile,
+        modifier = Modifier.fillMaxSize(),
+      )
+    }
+
+    // Prominent on-screen emergency release pill while mouse is captured
+    if (pointerCaptureEnabled) {
+      Surface(
+        color = CrimsonContainer.copy(alpha = 0.90f),
+        shape = RoundedCornerShape(10.dp),
+        border = BorderStroke(1.dp, CrimsonError.copy(alpha = 0.7f)),
+        modifier = Modifier
+          .align(Alignment.BottomCenter)
+          .safeDrawingPadding()
+          .padding(bottom = 12.dp),
+      ) {
+        Button(
+          onClick = { onTogglePointerCapture(false) },
+          colors = ButtonDefaults.buttonColors(
+            containerColor = Color.Transparent,
+            contentColor = CrimsonError,
+          ),
+          contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+          modifier = Modifier.testTag("fullscreen_release_mouse_button"),
+        ) {
+          Icon(
+            imageVector = Icons.Default.Mouse,
+            contentDescription = null,
+            modifier = Modifier.size(16.dp),
+          )
+          Spacer(modifier = Modifier.width(6.dp))
+          Text(
+            text = "Освободить мышь (СКМ)",
+            style = MaterialTheme.typography.labelLarge,
+          )
+        }
+      }
+    }
 
     AnimatedVisibility(
       visible = showHud,
@@ -665,10 +815,10 @@ fun FullscreenStreamOverlay(
             }
           }
 
-          Row(
+          FlowRow(
             modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
           ) {
             FilterChip(
               selected = inputForwardingEnabled,
@@ -695,24 +845,38 @@ fun FullscreenStreamOverlay(
               modifier = Modifier.testTag("fullscreen_toggle_input"),
             )
 
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-              FilterChip(
-                selected = pointerCaptureEnabled,
-                onClick = { onTogglePointerCapture(!pointerCaptureEnabled) },
-                label = {
-                  Text(
-                    text = if (pointerCaptureEnabled) "Захват мыши: ВКЛ" else "Захват мыши",
-                    style = MaterialTheme.typography.labelSmall,
-                  )
-                },
-                colors = FilterChipDefaults.filterChipColors(
-                  selectedContainerColor = ElectricCyanContainer,
-                  selectedLabelColor = ElectricCyan,
-                  containerColor = ObsidianSurfaceHigh,
-                  labelColor = TextSecondary,
-                ),
-                modifier = Modifier.testTag("fullscreen_toggle_pointer"),
+            FilterChip(
+              selected = pointerCaptureEnabled,
+              onClick = { onTogglePointerCapture(!pointerCaptureEnabled) },
+              label = {
+                Text(
+                  text = if (pointerCaptureEnabled) "Освободить мышь (СКМ)" else "Захват мыши (СКМ)",
+                  style = MaterialTheme.typography.labelSmall,
+                )
+              },
+              colors = FilterChipDefaults.filterChipColors(
+                selectedContainerColor = ElectricCyanContainer,
+                selectedLabelColor = ElectricCyan,
+                containerColor = ObsidianSurfaceHigh,
+                labelColor = TextSecondary,
+              ),
+              modifier = Modifier.testTag("fullscreen_toggle_pointer"),
+            )
+
+            OutlinedButton(
+              onClick = onOpenTouchEditor,
+              contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+              border = BorderStroke(1.dp, OutlineSubtle),
+              modifier = Modifier.testTag("fullscreen_touch_editor_button"),
+            ) {
+              Icon(
+                imageVector = Icons.Default.Gamepad,
+                contentDescription = null,
+                tint = ElectricCyan,
+                modifier = Modifier.size(15.dp),
               )
+              Spacer(modifier = Modifier.width(4.dp))
+              Text("Раскладка", style = MaterialTheme.typography.labelSmall, color = TextPrimary)
             }
 
             OutlinedButton(
@@ -730,8 +894,6 @@ fun FullscreenStreamOverlay(
               Spacer(modifier = Modifier.width(4.dp))
               Text("Сброс клавиш", style = MaterialTheme.typography.labelSmall, color = TextPrimary)
             }
-
-            Spacer(modifier = Modifier.weight(1f))
 
             Row(
               verticalAlignment = Alignment.CenterVertically,

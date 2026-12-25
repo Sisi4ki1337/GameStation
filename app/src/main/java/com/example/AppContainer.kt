@@ -7,6 +7,7 @@ import com.example.client.RecentHostsStore
 import com.example.client.input.ClientInputManager
 import com.example.core.discovery.LanDeviceDiscovery
 import com.example.core.input.AndroidInputCapabilityInspector
+import com.example.core.input.TouchMappingStore
 import com.example.core.streaming.AndroidStreamingCapabilityInspector
 import com.example.core.streaming.WebRtcFactoryHolder
 import com.example.host.HostAppCatalog
@@ -21,8 +22,11 @@ class AppContainer private constructor(context: Context) {
   val hostStreamingManager = HostStreamingManager(appContext, webRtcFactory)
   val hostController = HostServerController(appContext, hostAppCatalog, discovery, hostStreamingManager)
   val recentHostsStore = RecentHostsStore(appContext)
+  val touchMappingStore = TouchMappingStore(appContext)
   val clientStreamingManager = ClientStreamingManager(webRtcFactory)
-  val clientInputManager = ClientInputManager(appContext)
+  val clientInputManager = ClientInputManager(appContext).apply {
+    touchMappingProvider = { touchMappingStore.library.value }
+  }
   val clientController = ClientSessionController(appContext, clientStreamingManager, clientInputManager)
   val streamingInspector = AndroidStreamingCapabilityInspector()
   val inputInspector = AndroidInputCapabilityInspector()

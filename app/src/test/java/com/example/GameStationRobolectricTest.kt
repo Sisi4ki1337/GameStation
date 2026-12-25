@@ -1,7 +1,9 @@
 package com.example
 
 import android.app.Application
+import android.view.InputDevice
 import android.view.KeyEvent
+import android.view.MotionEvent
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -15,9 +17,13 @@ import androidx.test.core.app.ApplicationProvider
 import com.example.client.input.ClientInputManager
 import com.example.core.input.MouseButtons
 import com.example.core.input.RemoteInputStateTracker
+import com.example.core.input.TouchMappingDefaults
+import com.example.core.input.TouchMappingEvaluator
+import com.example.core.input.TouchMappingLibrary
 import com.example.core.model.DeviceRole
 import com.example.core.model.StreamConfig
 import com.example.core.model.StreamResolution
+import com.example.core.model.StreamStats
 import com.example.core.network.EncryptedEnvelope
 import com.example.core.network.GameStationProtocol
 import com.example.core.network.InputResetDto
@@ -28,14 +34,20 @@ import com.example.core.network.MouseButtonInputDto
 import com.example.core.network.MouseMoveInputDto
 import com.example.core.network.MouseScrollInputDto
 import com.example.core.network.SecureCommandEnvelope
+import com.example.core.network.TouchResetDto
+import com.example.core.network.TouchSlotDto
+import com.example.core.network.TouchSlotsBatchDto
 import com.example.core.network.WebSocketClientTransport
 import com.example.core.network.WireEnvelope
 import com.example.core.security.SessionCryptoManager
 import com.example.core.streaming.WebRtcFactoryHolder
+import com.example.ui.input.TouchMappingCard
 import com.example.ui.role.RoleSelectionScreen
+import com.example.ui.streaming.FullscreenStreamOverlay
 import com.example.ui.streaming.StreamSettingsControls
 import com.example.ui.theme.GameStationTheme
 import kotlinx.coroutines.runBlocking
+import org.webrtc.EglBase
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -442,5 +454,353 @@ class GameStationRobolectricTest {
     composeTestRule.onNodeWithTag("role_client_card").performScrollTo().assertIsDisplayed()
     composeTestRule.onNodeWithTag("role_client_card").performClick()
     assertEquals(DeviceRole.CLIENT, selectedRole)
+  }
+
+  @Test
+  fun `middle click toggles pointer capture without forwarding and releases stuck buttons`() {
+    val app = ApplicationProvider.getApplicationContext<Application>()
+    val manager = ClientInputManager(app)
+    var fakeClockMs = 1_000L
+    manager.setClockForTests { fakeClockMs }
+
+    val sentButtons = mutableListOf<MouseButtonInputDto>()
+    val sentMoves = mutableListOf<MouseMoveInputDto>()
+    val sentResets = mutableListOf<InputResetDto>()
+
+    manager.transportDelegate = object : ClientInputManager.TransportDelegate {
+      override fun sendMouseMove(dto: MouseMoveInputDto) {
+        sentMoves.add(dto)
+      }
+
+      override fun sendMouseButton(dto: MouseButtonInputDto) {
+        sentButtons.add(dto)
+      }
+
+      override fun sendMouseScroll(dto: MouseScrollInputDto) = Unit
+      override fun sendKey(dto: KeyInputDto) = Unit
+      override fun sendStateSync(dto: InputStateSyncDto) = Unit
+      override fun sendInputReset(dto: InputResetDto) {
+        sentResets.add(dto)
+      }
+    }
+
+    fun mouseMotion(
+      action: Int,
+      x: Float,
+      y: Float,
+      buttonState: Int,
+      source: Int = InputDevice.SOURCE_MOUSE,
+    ): MotionEvent {
+      val props = arrayOf(MotionEvent.PointerProperties().apply {
+        id = 0
+        toolType = MotionEvent.TOOL_TYPE_MOUSE
+      })
+      val coords = arrayOf(MotionEvent.PointerCoords().apply {
+        this.x = x
+        this.y = y
+      })
+      return MotionEvent.obtain(
+        fakeClockMs,
+        fakeClockMs,
+        action,
+        1,
+        props,
+        coords,
+        0,
+        buttonState,
+        1f,
+        1f,
+        0,
+        0,
+        source,
+        0,
+      )
+    }
+
+    // Hold left mouse button first, then press middle wheel -> must release LEFT and NOT forward MIDDLE
+    val leftDown = mouseMotion(MotionEvent.ACTION_DOWN, 100f, 100f, MotionEvent.BUTTON_PRIMARY)
+    assertTrue(manager.handleMotionEvent(leftDown, 1000, 500))
+    leftDown.recycle()
+    assertEquals(1, sentButtons.size)
+    assertTrue(sentButtons.last().isDown)
+    assertEquals(MouseButtons.LEFT, sentButtons.last().button)
+
+    val middleDown = mouseMotion(MotionEvent.ACTION_DOWN, 100f, 100f, MotionEvent.BUTTON_TERTIARY)
+    assertTrue(manager.handleMotionEvent(middleDown, 1000, 500))
+    middleDown.recycle()
+    assertTrue(manager.pointerCaptureEnabled.value)
+    assertFalse(sentButtons.any { it.button == MouseButtons.MIDDLE })
+    assertEquals(MouseButtons.LEFT, sentButtons.last().button)
+    assertFalse(sentButtons.last().isDown)
+
+    // Duplicate ACTION_DOWN while latched must NOT double-toggle capture off
+    val dupDown = mouseMotion(MotionEvent.ACTION_DOWN, 100f, 100f, MotionEvent.BUTTON_TERTIARY)
+    assertTrue(manager.handleMotionEvent(dupDown, 1000, 500))
+    dupDown.recycle()
+    assertTrue(manager.pointerCaptureEnabled.value)
+
+    val middleUp = mouseMotion(MotionEvent.ACTION_UP, 100f, 100f, 0)
+    assertTrue(manager.handleMotionEvent(middleUp, 1000, 500))
+    middleUp.recycle()
+    assertTrue(manager.pointerCaptureEnabled.value)
+    assertFalse(sentButtons.any { it.button == MouseButtons.MIDDLE })
+
+    // Relative moves within 8ms throttle window must accumulate deltas
+    fakeClockMs = 1_010L
+    val rel1 = mouseMotion(MotionEvent.ACTION_MOVE, 12f, -4f, 0, source = InputDevice.SOURCE_MOUSE_RELATIVE)
+    assertTrue(manager.handleMotionEvent(rel1, 1000, 500))
+    rel1.recycle()
+    assertEquals(1, sentMoves.size)
+    assertEquals(12f, sentMoves.last().dx, 0.001f)
+    assertEquals(-4f, sentMoves.last().dy, 0.001f)
+    assertTrue(sentMoves.last().isRelative)
+    assertTrue(sentMoves.last().pointerCaptureActive)
+
+    fakeClockMs = 1_012L // throttled
+    val rel2 = mouseMotion(MotionEvent.ACTION_MOVE, 5f, 3f, 0, source = InputDevice.SOURCE_MOUSE_RELATIVE)
+    assertTrue(manager.handleMotionEvent(rel2, 1000, 500))
+    rel2.recycle()
+    assertEquals(1, sentMoves.size)
+
+    fakeClockMs = 1_020L // flush accumulated (5+7, 3+2)
+    val rel3 = mouseMotion(MotionEvent.ACTION_MOVE, 7f, 2f, 0, source = InputDevice.SOURCE_MOUSE_RELATIVE)
+    assertTrue(manager.handleMotionEvent(rel3, 1000, 500))
+    rel3.recycle()
+    assertEquals(2, sentMoves.size)
+    assertEquals(12f, sentMoves.last().dx, 0.001f)
+    assertEquals(5f, sentMoves.last().dy, 0.001f)
+
+    // Second middle click turns capture OFF
+    val middleDown2 = mouseMotion(MotionEvent.ACTION_DOWN, 100f, 100f, MotionEvent.BUTTON_TERTIARY)
+    assertTrue(manager.handleMotionEvent(middleDown2, 1000, 500))
+    middleDown2.recycle()
+    assertFalse(manager.pointerCaptureEnabled.value)
+    assertFalse(sentButtons.any { it.button == MouseButtons.MIDDLE })
+
+    val middleUp2 = mouseMotion(MotionEvent.ACTION_UP, 100f, 100f, 0)
+    assertTrue(manager.handleMotionEvent(middleUp2, 1000, 500))
+    middleUp2.recycle()
+
+    // System capture loss and focus loss emergency releases
+    manager.setPointerCaptureEnabled(true)
+    assertTrue(manager.pointerCaptureEnabled.value)
+    manager.onSystemPointerCaptureChanged(false)
+    assertFalse(manager.pointerCaptureEnabled.value)
+
+    manager.setPointerCaptureEnabled(true)
+    manager.onWindowFocusLost()
+    assertFalse(manager.pointerCaptureEnabled.value)
+    assertTrue(sentResets.isNotEmpty())
+  }
+
+  @Test
+  fun `touch mapping evaluator normalizes wasd diagonal runs simultaneous buttons and camera`() {
+    val profile = TouchMappingDefaults.shooterProfile()
+    val evaluator = TouchMappingEvaluator()
+
+    // Press W -> DOWN at center then MOVE up
+    val wDown = evaluator.processKey(profile, KeyEvent.KEYCODE_W, isDown = true)
+    assertTrue(wDown.consumed)
+    assertEquals(2, wDown.slots.size)
+    assertEquals(TouchMappingEvaluator.PHASE_DOWN, wDown.slots[0].phase)
+    assertEquals(TouchMappingEvaluator.SLOT_WASD_STICK, wDown.slots[0].slotId)
+    assertEquals(TouchMappingEvaluator.PHASE_MOVE, wDown.slots[1].phase)
+    assertTrue(wDown.slots[1].yNorm < profile.wasdJoystick.centerY)
+
+    // Add D -> normalized diagonal (offset equals radiusNorm, not sqrt(2)*radiusNorm)
+    val dDown = evaluator.processKey(profile, KeyEvent.KEYCODE_D, isDown = true)
+    assertEquals(1, dDown.slots.size)
+    val diag = dDown.slots[0]
+    val dx = diag.xNorm - profile.wasdJoystick.centerX
+    val dy = diag.yNorm - profile.wasdJoystick.centerY
+    assertEquals(profile.wasdJoystick.radiusNorm, kotlin.math.hypot(dx, dy), 0.002f)
+
+    // Press Jump (Space) simultaneously with WASD active
+    val spaceDown = evaluator.processKey(profile, KeyEvent.KEYCODE_SPACE, isDown = true)
+    assertTrue(spaceDown.consumed)
+    assertEquals(TouchMappingEvaluator.PHASE_DOWN, spaceDown.slots.single().phase)
+    assertEquals(2, evaluator.activeSlotCount())
+
+    // Camera relative move emits DOWN then MOVE
+    val cam1 = evaluator.processCameraDelta(profile, 15f, -8f)
+    assertEquals(TouchMappingEvaluator.PHASE_DOWN, cam1?.phase)
+    assertTrue(cam1?.isCamera == true)
+    val cam2 = evaluator.processCameraDelta(profile, 10f, 4f)
+    assertEquals(TouchMappingEvaluator.PHASE_MOVE, cam2?.phase)
+    assertEquals(3, evaluator.activeSlotCount())
+
+    // Releasing camera leaves WASD + Space active
+    val camUp = evaluator.releaseCamera()
+    assertEquals(1, camUp.size)
+    assertEquals(TouchMappingEvaluator.PHASE_UP, camUp[0].phase)
+    assertEquals(2, evaluator.activeSlotCount())
+
+    // resetAll emits UP for remaining stick + button
+    val resetSlots = evaluator.resetAll(profile)
+    assertEquals(2, resetSlots.size)
+    assertTrue(resetSlots.all { it.phase == TouchMappingEvaluator.PHASE_UP })
+    assertEquals(0, evaluator.activeSlotCount())
+  }
+
+  @Test
+  fun `encrypted touch mapping batches preserve order across websocket transport`() {
+    val serverKp = SessionCryptoManager.generateEcKeyPair()
+    val clientKp = SessionCryptoManager.generateEcKeyPair()
+    val salt = SessionCryptoManager.generateSaltBase64()
+    val serverKeys = SessionCryptoManager.deriveSessionKeys(serverKp, clientKp.public, "135790", salt)
+    val clientKeys = SessionCryptoManager.deriveSessionKeys(clientKp, serverKp.public, "135790", salt)
+
+    val wireAdapter = GameStationProtocol.moshi.adapter(WireEnvelope::class.java)
+    val encryptedAdapter = GameStationProtocol.moshi.adapter(EncryptedEnvelope::class.java)
+    val commandAdapter = GameStationProtocol.moshi.adapter(SecureCommandEnvelope::class.java)
+    val touchAdapter = GameStationProtocol.moshi.adapter(TouchSlotsBatchDto::class.java)
+    val resetAdapter = GameStationProtocol.moshi.adapter(TouchResetDto::class.java)
+
+    val latch = CountDownLatch(2)
+    val receivedActions = Collections.synchronizedList(mutableListOf<String>())
+    val decodedBatch = AtomicReference<TouchSlotsBatchDto?>(null)
+
+    val server = LocalWebSocketServer(
+      port = 0,
+      listener = object : LocalWebSocketServer.Listener {
+        override fun onClientConnected(session: LocalWebSocketServer.ClientSession) = Unit
+        override fun onTextMessage(session: LocalWebSocketServer.ClientSession, message: String) {
+          val wire = wireAdapter.fromJson(message) ?: return
+          val enc = encryptedAdapter.fromJson(wire.payload) ?: return
+          val clear = SessionCryptoManager.decrypt(serverKeys.aesKey, enc.ivBase64, enc.ciphertextBase64)
+          val cmd = commandAdapter.fromJson(clear) ?: return
+          receivedActions.add(cmd.action)
+          if (cmd.action == GameStationProtocol.ACTION_TOUCH_SLOTS) {
+            decodedBatch.set(touchAdapter.fromJson(cmd.bodyJson))
+          }
+          latch.countDown()
+        }
+
+        override fun onClientDisconnected(session: LocalWebSocketServer.ClientSession, reason: String) = Unit
+        override fun onServerError(error: Throwable) = Unit
+      },
+    )
+    server.start()
+    val client = WebSocketClientTransport()
+
+    fun sendEncrypted(action: String, bodyJson: String) {
+      val cmdJson = commandAdapter.toJson(SecureCommandEnvelope(action, bodyJson))
+      val enc = SessionCryptoManager.encrypt(clientKeys.aesKey, cmdJson)
+      val encJson = encryptedAdapter.toJson(EncryptedEnvelope(enc.ivBase64, enc.ciphertextBase64))
+      client.send(wireAdapter.toJson(WireEnvelope(GameStationProtocol.TYPE_ENCRYPTED, encJson)))
+    }
+
+    try {
+      client.connect(
+        hostAddress = "127.0.0.1",
+        port = server.boundPort,
+        listener = object : WebSocketClientTransport.Listener {
+          override fun onOpen() {
+            sendEncrypted(
+              GameStationProtocol.ACTION_TOUCH_SLOTS,
+              touchAdapter.toJson(
+                TouchSlotsBatchDto(
+                  seq = 10L,
+                  slots = listOf(
+                    TouchSlotDto(
+                      slotId = TouchMappingEvaluator.SLOT_WASD_STICK,
+                      phase = TouchMappingEvaluator.PHASE_DOWN,
+                      xNorm = 0.17f,
+                      yNorm = 0.72f,
+                    ),
+                    TouchSlotDto(
+                      slotId = TouchMappingEvaluator.SLOT_CAMERA_LOOK,
+                      phase = TouchMappingEvaluator.PHASE_MOVE,
+                      xNorm = 0.72f,
+                      yNorm = 0.44f,
+                      dx = 14f,
+                      dy = -6f,
+                      isCamera = true,
+                    ),
+                  ),
+                  hideCursor = true,
+                ),
+              ),
+            )
+            sendEncrypted(
+              GameStationProtocol.ACTION_TOUCH_RESET,
+              resetAdapter.toJson(TouchResetDto(reason = "Session ended")),
+            )
+          }
+
+          override fun onMessage(text: String) = Unit
+          override fun onClosed(reason: String) = Unit
+          override fun onFailure(message: String) = Unit
+        },
+      )
+
+      assertTrue("Expected 2 encrypted touch packets", latch.await(5, TimeUnit.SECONDS))
+      assertEquals(
+        listOf(GameStationProtocol.ACTION_TOUCH_SLOTS, GameStationProtocol.ACTION_TOUCH_RESET),
+        receivedActions,
+      )
+      assertEquals(2, decodedBatch.get()?.slots?.size)
+      assertTrue(decodedBatch.get()?.hideCursor == true)
+    } finally {
+      client.disconnect()
+      server.stop()
+    }
+  }
+
+  @Test
+  fun `touch mapping card toggles enabled state and opens editor`() {
+    var library by mutableStateOf(TouchMappingLibrary())
+    var editorOpened = false
+
+    composeTestRule.setContent {
+      GameStationTheme {
+        TouchMappingCard(
+          library = library,
+          activeSlotsCount = 0,
+          onToggleEnabled = { library = library.copy(enabled = it) },
+          onSelectProfile = { library = library.copy(activeProfileId = it) },
+          onOpenEditor = { editorOpened = true },
+          onCreateProfile = {},
+          onDeleteProfile = {},
+        )
+      }
+    }
+
+    composeTestRule.waitForIdle()
+    assertFalse(library.enabled)
+    composeTestRule.onNodeWithTag("touch_mapping_toggle").performClick()
+    assertTrue(library.enabled)
+
+    composeTestRule.onNodeWithTag("touch_mapping_open_editor").performClick()
+    assertTrue(editorOpened)
+  }
+
+  @Test
+  fun `fullscreen overlay shows emergency mouse release button when pointer captured`() {
+    var captured by mutableStateOf(true)
+    val eglBase = EglBase.create()
+    try {
+      composeTestRule.setContent {
+        GameStationTheme {
+          FullscreenStreamOverlay(
+            videoTrack = null,
+            eglContext = eglBase.eglBaseContext,
+            stats = StreamStats(),
+            statusText = "Видеопоток активен",
+            pointerCaptureEnabled = captured,
+            onTogglePointerCapture = { captured = it },
+            onExitFullscreen = {},
+            onStopStream = {},
+          )
+        }
+      }
+
+      composeTestRule.waitForIdle()
+      composeTestRule.onNodeWithTag("fullscreen_release_mouse_button").assertIsDisplayed()
+      composeTestRule.onNodeWithTag("fullscreen_release_mouse_button").performClick()
+      assertFalse(captured)
+    } finally {
+      eglBase.release()
+    }
   }
 }

@@ -6,6 +6,9 @@ import androidx.lifecycle.viewModelScope
 import com.example.AppContainer
 import com.example.client.input.ClientInputManager
 import com.example.core.input.AndroidCompatibilityChecker
+import com.example.core.input.TouchMappingLibrary
+import com.example.core.input.TouchMappingProfile
+import com.example.core.input.TouchMappingStore
 import com.example.core.model.AndroidCompatibilityReport
 import com.example.core.model.ClientConnectionState
 import com.example.core.model.ClientStreamingState
@@ -59,7 +62,11 @@ data class ClientUiState(
   val remoteHostInputStatus: RemoteHostInputStatus = RemoteHostInputStatus(),
   val inputForwardingEnabled: Boolean = true,
   val pointerCaptureEnabled: Boolean = false,
+  val pointerCaptureNotice: String? = null,
   val heldInputsCount: Int = 0,
+  val activeTouchSlotsCount: Int = 0,
+  val touchMappingLibrary: TouchMappingLibrary = TouchMappingLibrary(),
+  val isTouchMappingEditorOpen: Boolean = false,
   val compatibilityReport: AndroidCompatibilityReport = AndroidCompatibilityChecker.inspect(),
   val modules: List<ModuleReadiness> = emptyList(),
 )
@@ -71,6 +78,7 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
   private val controller = container.clientController
   private val streamingManager = container.clientStreamingManager
   private val recentHostsStore = container.recentHostsStore
+  private val touchMappingStore: TouchMappingStore = container.touchMappingStore
   val inputManager: ClientInputManager = container.clientInputManager
 
   val eglContext: EglBase.Context
@@ -82,24 +90,55 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
   private val activeTab = MutableStateFlow(ClientWorkspaceTab.STREAM)
   private val streamConfig = MutableStateFlow(StreamConfig())
   private val isFullscreen = MutableStateFlow(false)
+  private val isTouchMappingEditorOpen = MutableStateFlow(false)
   private val compatReport = AndroidCompatibilityChecker.inspect()
 
   private val inputFlow = combine(
-    inputManager.deviceStatus,
-    inputManager.remoteHostStatus,
-    inputManager.inputForwardingEnabled,
-    inputManager.pointerCaptureEnabled,
-    inputManager.heldInputsCount,
-  ) { devStatus, hostStatus, forwarding, pointerCapture, heldCount ->
-    InputUiBundle(devStatus, hostStatus, forwarding, pointerCapture, heldCount)
+    combine(
+      inputManager.deviceStatus,
+      inputManager.remoteHostStatus,
+      inputManager.inputForwardingEnabled,
+      inputManager.pointerCaptureEnabled,
+      inputManager.heldInputsCount,
+    ) { devStatus, hostStatus, forwarding, pointerCapture, heldCount ->
+      InputCoreBundle(devStatus, hostStatus, forwarding, pointerCapture, heldCount)
+    },
+    inputManager.pointerCaptureNotice,
+    inputManager.activeTouchSlotsCount,
+    touchMappingStore.library,
+    isTouchMappingEditorOpen,
+  ) { core, notice, activeSlots, library, editorOpen ->
+    InputUiBundle(
+      deviceStatus = core.deviceStatus,
+      remoteHostStatus = core.remoteHostStatus,
+      forwardingEnabled = core.forwardingEnabled,
+      pointerCaptureEnabled = core.pointerCaptureEnabled,
+      pointerCaptureNotice = notice,
+      heldCount = core.heldCount,
+      activeTouchSlotsCount = activeSlots,
+      touchMappingLibrary = library,
+      isTouchMappingEditorOpen = editorOpen,
+    )
   }
+
+  private data class InputCoreBundle(
+    val deviceStatus: InputDeviceStatus,
+    val remoteHostStatus: RemoteHostInputStatus,
+    val forwardingEnabled: Boolean,
+    val pointerCaptureEnabled: Boolean,
+    val heldCount: Int,
+  )
 
   private data class InputUiBundle(
     val deviceStatus: InputDeviceStatus,
     val remoteHostStatus: RemoteHostInputStatus,
     val forwardingEnabled: Boolean,
     val pointerCaptureEnabled: Boolean,
+    val pointerCaptureNotice: String?,
     val heldCount: Int,
+    val activeTouchSlotsCount: Int,
+    val touchMappingLibrary: TouchMappingLibrary,
+    val isTouchMappingEditorOpen: Boolean,
   )
 
   val uiState: StateFlow<ClientUiState> = combine(
@@ -222,7 +261,11 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
       remoteHostInputStatus = inputUi.remoteHostStatus,
       inputForwardingEnabled = inputUi.forwardingEnabled,
       pointerCaptureEnabled = inputUi.pointerCaptureEnabled,
+      pointerCaptureNotice = inputUi.pointerCaptureNotice,
       heldInputsCount = inputUi.heldCount,
+      activeTouchSlotsCount = inputUi.activeTouchSlotsCount,
+      touchMappingLibrary = inputUi.touchMappingLibrary,
+      isTouchMappingEditorOpen = inputUi.isTouchMappingEditorOpen,
       compatibilityReport = compatReport,
       modules = modules,
     )
@@ -349,12 +392,61 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
     inputManager.setPointerCaptureEnabled(enabled)
   }
 
+  fun onSystemPointerCaptureChanged(hasCapture: Boolean) {
+    inputManager.onSystemPointerCaptureChanged(hasCapture)
+  }
+
+  fun onStreamWindowFocusLost() {
+    inputManager.onWindowFocusLost()
+  }
+
+  fun setTouchMappingEnabled(enabled: Boolean) {
+    touchMappingStore.setEnabled(enabled)
+    if (!enabled) {
+      inputManager.resetAll("Touch Mapping выключен")
+    }
+  }
+
+  fun selectTouchProfile(profileId: String) {
+    inputManager.resetAll("Смена профиля Touch Mapping")
+    touchMappingStore.selectProfile(profileId)
+  }
+
+  fun createTouchProfile(name: String) {
+    val active = touchMappingStore.library.value.activeProfile()
+    touchMappingStore.createProfile(name, basedOn = active)
+    isTouchMappingEditorOpen.value = true
+  }
+
+  fun saveTouchProfile(profile: TouchMappingProfile) {
+    touchMappingStore.saveProfile(profile)
+  }
+
+  fun deleteTouchProfile(profileId: String) {
+    touchMappingStore.deleteProfile(profileId)
+  }
+
+  fun resetTouchProfilesToDefaults() {
+    touchMappingStore.resetBuiltInDefaults()
+  }
+
+  fun openTouchMappingEditor() {
+    inputManager.emergencyReleasePointerCapture("Открыт редактор Touch Mapping")
+    isTouchMappingEditorOpen.value = true
+  }
+
+  fun closeTouchMappingEditor() {
+    isTouchMappingEditorOpen.value = false
+  }
+
   fun resetInputState() {
     inputManager.resetAll("Сброс пользователем на CLIENT")
   }
 
   fun disconnect() {
     isFullscreen.value = false
+    isTouchMappingEditorOpen.value = false
+    inputManager.emergencyReleasePointerCapture("Отключение от HOST")
     controller.disconnect()
   }
 

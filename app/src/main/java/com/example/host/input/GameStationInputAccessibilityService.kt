@@ -25,17 +25,21 @@ import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import androidx.annotation.RequiresApi
 import com.example.core.input.MouseButtons
+import com.example.core.input.TouchMappingEvaluator
 import com.example.core.network.KeyInputDto
 import com.example.core.network.MouseButtonInputDto
 import com.example.core.network.MouseMoveInputDto
 import com.example.core.network.MouseScrollInputDto
+import com.example.core.network.TouchSlotDto
+import com.example.core.network.TouchSlotsBatchDto
 
 /**
- * User-enabled AccessibilityService on HOST for non-root, non-ADB remote mouse & keyboard input.
- * - Uses Accessibility overlay (TYPE_ACCESSIBILITY_OVERLAY) for live remote mouse cursor.
- * - Uses dispatchGesture (API 24+ / StrokeDescription continueStroke API 26+) for clicks, drags, scroll.
- * - Uses AccessibilityService.InputMethod (API 33+) when available, with AccessibilityNodeInfo
- *   & global navigation fallback on Android 9-12 (API 28-32).
+ * User-enabled AccessibilityService on HOST for non-root, non-ADB remote mouse, keyboard,
+ * and best-effort Touch Mapping input.
+ * - Hides the virtual cursor overlay automatically while client Pointer Capture is active.
+ * - Combines active touch slots into one GestureDescription batch (API 26+ continueStroke) up
+ *   to GestureDescription.getMaxStrokeCount(), honestly noting Android non-root limits.
+ * - Uses AccessibilityService.InputMethod (API 33+) with AccessibilityNodeInfo fallback on API 24-32.
  */
 @SuppressLint("AccessibilityPolicy")
 class GameStationInputAccessibilityService : AccessibilityService() {
@@ -45,6 +49,26 @@ class GameStationInputAccessibilityService : AccessibilityService() {
     val cursorYNorm: Float,
     val summary: String,
     val limitationNotice: String? = null,
+  )
+
+  data class TouchBatchOutcome(
+    val activeSlotsCount: Int,
+    val summary: String,
+    val limitationNotice: String? = null,
+  )
+
+  private data class ActiveTouchSlot(
+    val slotId: String,
+    var prevX: Float,
+    var prevY: Float,
+    var targetX: Float,
+    var targetY: Float,
+    val isCamera: Boolean,
+    val anchorX: Float,
+    val anchorY: Float,
+    var releasePending: Boolean = false,
+    var needsReCenter: Boolean = false,
+    var stroke: GestureDescription.StrokeDescription? = null,
   )
 
   private val mainHandler = Handler(Looper.getMainLooper())
@@ -65,6 +89,13 @@ class GameStationInputAccessibilityService : AccessibilityService() {
   private var lastDragX: Float = 0f
   private var lastDragY: Float = 0f
   private var lastDragUpdateMs: Long = 0L
+
+  private val activeTouchSlots = linkedMapOf<String, ActiveTouchSlot>()
+  private var touchFlushScheduled = false
+  private val touchFlushRunnable = Runnable {
+    touchFlushScheduled = false
+    flushTouchSlotsFrame()
+  }
 
   private val hideCursorRunnable = Runnable {
     cursorOverlay?.visibility = View.GONE
@@ -93,6 +124,7 @@ class GameStationInputAccessibilityService : AccessibilityService() {
 
   override fun onDestroy() {
     HostInputServiceBridge.detachService(this)
+    mainHandler.removeCallbacks(touchFlushRunnable)
     mainHandler.post { removeCursorOverlay() }
     imeHelper = null
     super.onDestroy()
@@ -111,10 +143,14 @@ class GameStationInputAccessibilityService : AccessibilityService() {
     val py = (cursorYNorm * (screenH - 1)).coerceIn(0f, (screenH - 1).toFloat())
 
     mainHandler.post {
-      updateCursorOverlayPosition(px, py)
+      if (dto.pointerCaptureActive) {
+        hideCursorOverlayNow()
+      } else {
+        updateCursorOverlayPosition(px, py)
+      }
       if (isLeftDragging && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
         val now = SystemClock.uptimeMillis()
-        if (now - lastDragUpdateMs >= 32L) {
+        if (now - lastDragUpdateMs >= 28L) {
           continueDragStroke(px, py)
           lastDragUpdateMs = now
         }
@@ -167,12 +203,8 @@ class GameStationInputAccessibilityService : AccessibilityService() {
         }
       }
       MouseButtons.MIDDLE -> {
-        if (!dto.isDown) {
-          performGlobalAction(GLOBAL_ACTION_HOME)
-          DispatchOutcome(cursorXNorm, cursorYNorm, "СКМ → Домой (Home)")
-        } else {
-          DispatchOutcome(cursorXNorm, cursorYNorm, "СКМ нажата")
-        }
+        // Middle click is reserved on CLIENT to toggle Pointer Capture; ignore safely on HOST
+        DispatchOutcome(cursorXNorm, cursorYNorm, "СКМ зарезервирована под захват мыши")
       }
       MouseButtons.BACK -> {
         if (!dto.isDown) performGlobalAction(GLOBAL_ACTION_BACK)
@@ -225,7 +257,6 @@ class GameStationInputAccessibilityService : AccessibilityService() {
       }
     }
 
-    // API 33+: AccessibilityService InputConnection handles hardware-like KeyEvent + IME text
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
       val ic = runCatching { (imeHelper ?: inputMethod)?.currentInputConnection }.getOrNull()
       if (ic != null) {
@@ -254,13 +285,11 @@ class GameStationInputAccessibilityService : AccessibilityService() {
       return DispatchOutcome(cursorXNorm, cursorYNorm, "Клавиша #${dto.keyCode} отпущена")
     }
 
-    // Back/Escape fallback when no IME input field is active
     if (dto.keyCode == KeyEvent.KEYCODE_ESCAPE || dto.keyCode == KeyEvent.KEYCODE_BACK) {
       performGlobalAction(GLOBAL_ACTION_BACK)
       return DispatchOutcome(cursorXNorm, cursorYNorm, "Клавиша Esc/Back → Назад")
     }
 
-    // Fallback via AccessibilityNodeInfo on Android 9-12 or when InputConnection is inactive
     val root = runCatching { rootInActiveWindow }.getOrNull()
     val focusedInput = root?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
     if (focusedInput != null) {
@@ -285,15 +314,226 @@ class GameStationInputAccessibilityService : AccessibilityService() {
     )
   }
 
+  fun handleTouchSlotsBatch(dto: TouchSlotsBatchDto): TouchBatchOutcome {
+    if (dto.hideCursor) {
+      mainHandler.post { hideCursorOverlayNow() }
+    }
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+      // Android 7.0-7.1 lacks StrokeDescription.continueStroke()
+      mainHandler.post {
+        val (w, h) = screenDimensionsPx()
+        dto.slots.filter { it.phase == TouchMappingEvaluator.PHASE_DOWN }.forEach { slot ->
+          dispatchTapGesture(
+            (slot.xNorm * (w - 1)).coerceIn(2f, (w - 2).toFloat()),
+            (slot.yNorm * (h - 1)).coerceIn(2f, (h - 2).toFloat()),
+          )
+        }
+      }
+      return TouchBatchOutcome(
+        activeSlotsCount = 0,
+        summary = "Touch Mapping (API 24-25: только одиночные нажатия)",
+        limitationNotice = "На Android 7.0–7.1 удержание и одновременный мультитач недоступны без API 26+ continueStroke().",
+      )
+    }
+
+    mainHandler.post {
+      applyIncomingTouchSlots(dto.slots)
+      scheduleTouchFlush()
+    }
+
+    val liveCount = synchronized(activeTouchSlots) {
+      activeTouchSlots.values.count { !it.releasePending }
+    }
+    return TouchBatchOutcome(
+      activeSlotsCount = liveCount,
+      summary = "Touch Mapping: ${dto.slots.size} соб. • слотов: $liveCount",
+      limitationNotice = "AccessibilityService выполняет мультитач пакетами жестов (best-effort): часть игр может кратковременно прерывать удержание при смене числа пальцев.",
+    )
+  }
+
+  fun resetTouchSlots(hideCursor: Boolean) {
+    mainHandler.post {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && activeTouchSlots.isNotEmpty()) {
+        val snapshot = synchronized(activeTouchSlots) {
+          activeTouchSlots.values.forEach { it.releasePending = true }
+          activeTouchSlots.values.toList()
+        }
+        if (snapshot.isNotEmpty()) {
+          flushTouchSlotsFrame()
+        }
+      }
+      synchronized(activeTouchSlots) { activeTouchSlots.clear() }
+      if (hideCursor) hideCursorOverlayNow()
+    }
+  }
+
   fun resetOngoingGestures(hideCursor: Boolean) {
     isLeftDragging = false
     mainHandler.post {
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && activeStroke != null) {
         finishDragStroke(lastDragX, lastDragY)
       }
-      if (hideCursor) {
-        cursorOverlay?.visibility = View.GONE
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && activeTouchSlots.isNotEmpty()) {
+        synchronized(activeTouchSlots) {
+          activeTouchSlots.values.forEach { it.releasePending = true }
+        }
+        flushTouchSlotsFrame()
       }
+      if (hideCursor) {
+        hideCursorOverlayNow()
+      }
+    }
+  }
+
+  private fun applyIncomingTouchSlots(slots: List<TouchSlotDto>) {
+    val (screenW, screenH) = screenDimensionsPx()
+    val w = screenW.toFloat()
+    val h = screenH.toFloat()
+    val margin = 36f
+
+    synchronized(activeTouchSlots) {
+      slots.forEach { slot ->
+        when (slot.phase) {
+          TouchMappingEvaluator.PHASE_DOWN -> {
+            val anchorX = (slot.xNorm * (w - 1f)).coerceIn(8f, w - 8f)
+            val anchorY = (slot.yNorm * (h - 1f)).coerceIn(8f, h - 8f)
+            val targetX = if (slot.isCamera) (anchorX + slot.dx).coerceIn(8f, w - 8f) else anchorX
+            val targetY = if (slot.isCamera) (anchorY + slot.dy).coerceIn(8f, h - 8f) else anchorY
+            activeTouchSlots[slot.slotId] = ActiveTouchSlot(
+              slotId = slot.slotId,
+              prevX = anchorX,
+              prevY = anchorY,
+              targetX = targetX,
+              targetY = targetY,
+              isCamera = slot.isCamera,
+              anchorX = anchorX,
+              anchorY = anchorY,
+            )
+          }
+
+          TouchMappingEvaluator.PHASE_MOVE -> {
+            val existing = activeTouchSlots[slot.slotId]
+            if (existing != null && !existing.releasePending) {
+              if (slot.isCamera) {
+                val nx = existing.targetX + slot.dx
+                val ny = existing.targetY + slot.dy
+                if (nx < margin || nx > w - margin || ny < margin || ny > h - margin) {
+                  // Re-center camera stroke cleanly on next frame for continuous 360° look
+                  existing.needsReCenter = true
+                  existing.targetX = nx.coerceIn(8f, w - 8f)
+                  existing.targetY = ny.coerceIn(8f, h - 8f)
+                } else {
+                  existing.targetX = nx
+                  existing.targetY = ny
+                }
+              } else {
+                existing.targetX = (slot.xNorm * (w - 1f)).coerceIn(8f, w - 8f)
+                existing.targetY = (slot.yNorm * (h - 1f)).coerceIn(8f, h - 8f)
+              }
+            } else if (slot.isCamera) {
+              val anchorX = (slot.xNorm * (w - 1f)).coerceIn(8f, w - 8f)
+              val anchorY = (slot.yNorm * (h - 1f)).coerceIn(8f, h - 8f)
+              activeTouchSlots[slot.slotId] = ActiveTouchSlot(
+                slotId = slot.slotId,
+                prevX = anchorX,
+                prevY = anchorY,
+                targetX = (anchorX + slot.dx).coerceIn(8f, w - 8f),
+                targetY = (anchorY + slot.dy).coerceIn(8f, h - 8f),
+                isCamera = true,
+                anchorX = anchorX,
+                anchorY = anchorY,
+              )
+            }
+          }
+
+          TouchMappingEvaluator.PHASE_UP -> {
+            val existing = activeTouchSlots[slot.slotId]
+            if (existing != null) {
+              existing.releasePending = true
+            }
+          }
+        }
+      }
+    }
+  }
+
+  private fun scheduleTouchFlush() {
+    if (touchFlushScheduled) return
+    touchFlushScheduled = true
+    mainHandler.postDelayed(touchFlushRunnable, 24L)
+  }
+
+  @RequiresApi(Build.VERSION_CODES.O)
+  private fun flushTouchSlotsFrame() {
+    val maxStrokes = runCatching { GestureDescription.getMaxStrokeCount() }.getOrDefault(10).coerceAtLeast(1)
+    val builder = GestureDescription.Builder()
+    var strokeCount = 0
+    val toRemove = mutableListOf<String>()
+    val toRecenter = mutableListOf<ActiveTouchSlot>()
+    var needsKeepAlive = false
+
+    synchronized(activeTouchSlots) {
+      val iter = activeTouchSlots.values.iterator()
+      while (iter.hasNext() && strokeCount < maxStrokes) {
+        val slot = iter.next()
+        val willContinue = !slot.releasePending && !slot.needsReCenter
+        val path = Path().apply {
+          moveTo(slot.prevX, slot.prevY)
+          lineTo(slot.targetX, slot.targetY)
+        }
+        val duration = if (willContinue) 28L else 12L
+        val nextStroke = if (slot.stroke == null) {
+          GestureDescription.StrokeDescription(path, 0L, duration, willContinue)
+        } else {
+          runCatching {
+            slot.stroke!!.continueStroke(path, 0L, duration, willContinue)
+          }.getOrElse {
+            GestureDescription.StrokeDescription(path, 0L, duration, willContinue)
+          }
+        }
+
+        runCatching { builder.addStroke(nextStroke) }.onSuccess {
+          strokeCount++
+          slot.prevX = slot.targetX
+          slot.prevY = slot.targetY
+          if (slot.releasePending) {
+            slot.stroke = null
+            toRemove.add(slot.slotId)
+          } else if (slot.needsReCenter) {
+            slot.stroke = null
+            slot.needsReCenter = false
+            slot.prevX = slot.anchorX
+            slot.prevY = slot.anchorY
+            slot.targetX = slot.anchorX
+            slot.targetY = slot.anchorY
+            toRecenter.add(slot)
+            needsKeepAlive = true
+          } else {
+            slot.stroke = nextStroke
+            needsKeepAlive = true
+          }
+        }
+      }
+      toRemove.forEach { activeTouchSlots.remove(it) }
+    }
+
+    if (strokeCount == 0) return
+
+    val gesture = builder.build()
+    dispatchGesture(
+      gesture,
+      object : GestureResultCallback() {
+        override fun onCancelled(gestureDescription: GestureDescription?) {
+          synchronized(activeTouchSlots) {
+            activeTouchSlots.values.forEach { it.stroke = null }
+          }
+        }
+      },
+      mainHandler,
+    )
+
+    if (needsKeepAlive && activeTouchSlots.isNotEmpty()) {
+      scheduleTouchFlush()
     }
   }
 
@@ -434,6 +674,11 @@ class GameStationInputAccessibilityService : AccessibilityService() {
     runCatching { windowManager?.updateViewLayout(overlay, params) }
     mainHandler.removeCallbacks(hideCursorRunnable)
     mainHandler.postDelayed(hideCursorRunnable, 8000L)
+  }
+
+  private fun hideCursorOverlayNow() {
+    mainHandler.removeCallbacks(hideCursorRunnable)
+    cursorOverlay?.visibility = View.GONE
   }
 
   private fun removeCursorOverlay() {

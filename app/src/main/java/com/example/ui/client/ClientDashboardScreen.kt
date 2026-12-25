@@ -85,6 +85,8 @@ import com.example.ui.common.GameStationTopBar
 import com.example.ui.common.HostAppCard
 import com.example.ui.common.LaunchFeedbackBanner
 import com.example.ui.common.ModuleReadinessSection
+import com.example.ui.input.TouchMappingCard
+import com.example.ui.input.TouchMappingEditorDialog
 import com.example.ui.streaming.FullscreenStreamOverlay
 import com.example.ui.streaming.StreamSettingsControls
 import com.example.ui.streaming.StreamTelemetryBadges
@@ -136,76 +138,87 @@ fun ClientDashboardScreen(
       remoteHostInputStatus = uiState.remoteHostInputStatus,
       inputForwardingEnabled = uiState.inputForwardingEnabled,
       pointerCaptureEnabled = uiState.pointerCaptureEnabled,
+      touchMappingEnabled = uiState.touchMappingLibrary.enabled,
+      activeTouchProfile = uiState.touchMappingLibrary.activeProfile(),
       onToggleInputForwarding = viewModel::setInputForwardingEnabled,
       onTogglePointerCapture = viewModel::setPointerCaptureEnabled,
+      onSystemPointerCaptureChanged = viewModel::onSystemPointerCaptureChanged,
+      onWindowFocusLost = viewModel::onStreamWindowFocusLost,
+      onOpenTouchEditor = viewModel::openTouchMappingEditor,
       onResetInputState = viewModel::resetInputState,
       onMotionEvent = viewModel.inputManager::handleMotionEvent,
       onKeyEvent = viewModel.inputManager::handleKeyEvent,
       onExitFullscreen = { viewModel.setFullscreen(false) },
       onStopStream = viewModel::stopStream,
     )
-    return
-  }
-
-  Column(
-    modifier = modifier
-      .fillMaxSize()
-      .background(ObsidianBg),
-  ) {
-    GameStationTopBar(
-      role = DeviceRole.CLIENT,
-      onSwitchRole = onSwitchRole,
-    )
-
-    BoxWithConstraints(
-      modifier = Modifier
+  } else {
+    Column(
+      modifier = modifier
         .fillMaxSize()
-        .padding(horizontal = 16.dp),
+        .background(ObsidianBg),
     ) {
-      val isWide = maxWidth >= 760.dp
+      GameStationTopBar(
+        role = DeviceRole.CLIENT,
+        onSwitchRole = onSwitchRole,
+      )
 
-      if (connState is ClientConnectionState.Connected) {
-        ConnectedClientWorkspace(
-          uiState = uiState,
-          connectedState = connState,
-          eglContext = viewModel.eglContext,
-          isWide = isWide,
-          onDisconnect = viewModel::disconnect,
-          onSelectTab = viewModel::setActiveTab,
-          onRequestStartStream = viewModel::requestStartStream,
-          onStopStream = viewModel::stopStream,
-          onEnterFullscreen = { viewModel.setFullscreen(true) },
-          onResolutionChange = viewModel::updateResolution,
-          onFpsChange = viewModel::updateFps,
-          onBitrateChange = viewModel::updateBitrate,
-          onLowLatencyChange = viewModel::updateLowLatencyMode,
-          onAdaptiveChange = viewModel::updateAdaptiveQuality,
-          onToggleInputForwarding = viewModel::setInputForwardingEnabled,
-          onTogglePointerCapture = viewModel::setPointerCaptureEnabled,
-          onResetInputState = viewModel::resetInputState,
-          onMotionEvent = viewModel.inputManager::handleMotionEvent,
-          onKeyEvent = viewModel.inputManager::handleKeyEvent,
-          onRefreshApps = viewModel::refreshHostApps,
-          onSearchChange = viewModel::setSearchQuery,
-          onFilterSelect = viewModel::setCategoryFilter,
-          onLaunchApp = viewModel::launchAppOnHost,
-        )
-      } else {
-        DiscoveryAndConnectWorkspace(
-          uiState = uiState,
-          isWide = isWide,
-          onRefreshScan = viewModel::refreshDiscovery,
-          onOpenManualIp = {
-            viewModel.clearError()
-            showManualIpDialog = true
-          },
-          onSelectHost = { host ->
-            viewModel.clearError()
-            selectedHostForPin = host
-          },
-          onCancelReconnect = viewModel::disconnect,
-          onDismissError = viewModel::clearError,
-        )
+      BoxWithConstraints(
+        modifier = Modifier
+          .fillMaxSize()
+          .padding(horizontal = 16.dp),
+      ) {
+        val isWide = maxWidth >= 760.dp
+
+        if (connState is ClientConnectionState.Connected) {
+          ConnectedClientWorkspace(
+            uiState = uiState,
+            connectedState = connState,
+            eglContext = viewModel.eglContext,
+            isWide = isWide,
+            onDisconnect = viewModel::disconnect,
+            onSelectTab = viewModel::setActiveTab,
+            onRequestStartStream = viewModel::requestStartStream,
+            onStopStream = viewModel::stopStream,
+            onEnterFullscreen = { viewModel.setFullscreen(true) },
+            onResolutionChange = viewModel::updateResolution,
+            onFpsChange = viewModel::updateFps,
+            onBitrateChange = viewModel::updateBitrate,
+            onLowLatencyChange = viewModel::updateLowLatencyMode,
+            onAdaptiveChange = viewModel::updateAdaptiveQuality,
+            onToggleInputForwarding = viewModel::setInputForwardingEnabled,
+            onTogglePointerCapture = viewModel::setPointerCaptureEnabled,
+            onSystemPointerCaptureChanged = viewModel::onSystemPointerCaptureChanged,
+            onWindowFocusLost = viewModel::onStreamWindowFocusLost,
+            onResetInputState = viewModel::resetInputState,
+            onToggleTouchMapping = viewModel::setTouchMappingEnabled,
+            onSelectTouchProfile = viewModel::selectTouchProfile,
+            onCreateTouchProfile = viewModel::createTouchProfile,
+            onDeleteTouchProfile = viewModel::deleteTouchProfile,
+            onOpenTouchEditor = viewModel::openTouchMappingEditor,
+            onMotionEvent = viewModel.inputManager::handleMotionEvent,
+            onKeyEvent = viewModel.inputManager::handleKeyEvent,
+            onRefreshApps = viewModel::refreshHostApps,
+            onSearchChange = viewModel::setSearchQuery,
+            onFilterSelect = viewModel::setCategoryFilter,
+            onLaunchApp = viewModel::launchAppOnHost,
+          )
+        } else {
+          DiscoveryAndConnectWorkspace(
+            uiState = uiState,
+            isWide = isWide,
+            onRefreshScan = viewModel::refreshDiscovery,
+            onOpenManualIp = {
+              viewModel.clearError()
+              showManualIpDialog = true
+            },
+            onSelectHost = { host ->
+              viewModel.clearError()
+              selectedHostForPin = host
+            },
+            onCancelReconnect = viewModel::disconnect,
+            onDismissError = viewModel::clearError,
+          )
+        }
       }
     }
   }
@@ -228,6 +241,17 @@ fun ClientDashboardScreen(
         viewModel.connectManualIp(ip, port, pin)
       },
       onDismiss = { showManualIpDialog = false },
+    )
+  }
+
+  if (uiState.isTouchMappingEditorOpen) {
+    TouchMappingEditorDialog(
+      initialProfile = uiState.touchMappingLibrary.activeProfile(),
+      onSave = { updated ->
+        viewModel.saveTouchProfile(updated)
+        viewModel.closeTouchMappingEditor()
+      },
+      onDismiss = viewModel::closeTouchMappingEditor,
     )
   }
 }
@@ -696,7 +720,14 @@ private fun ConnectedClientWorkspace(
   onAdaptiveChange: (Boolean) -> Unit,
   onToggleInputForwarding: (Boolean) -> Unit,
   onTogglePointerCapture: (Boolean) -> Unit,
+  onSystemPointerCaptureChanged: (Boolean) -> Unit,
+  onWindowFocusLost: () -> Unit,
   onResetInputState: () -> Unit,
+  onToggleTouchMapping: (Boolean) -> Unit,
+  onSelectTouchProfile: (String) -> Unit,
+  onCreateTouchProfile: (String) -> Unit,
+  onDeleteTouchProfile: (String) -> Unit,
+  onOpenTouchEditor: () -> Unit,
   onMotionEvent: (MotionEvent, Int, Int) -> Boolean,
   onKeyEvent: (KeyEvent) -> Boolean,
   onRefreshApps: () -> Unit,
@@ -730,6 +761,8 @@ private fun ConnectedClientWorkspace(
             onBitrateChange = onBitrateChange,
             onLowLatencyChange = onLowLatencyChange,
             onAdaptiveChange = onAdaptiveChange,
+            onSystemPointerCaptureChanged = onSystemPointerCaptureChanged,
+            onWindowFocusLost = onWindowFocusLost,
             onMotionEvent = onMotionEvent,
             onKeyEvent = onKeyEvent,
           )
@@ -740,6 +773,17 @@ private fun ConnectedClientWorkspace(
             onToggleInputForwarding = onToggleInputForwarding,
             onTogglePointerCapture = onTogglePointerCapture,
             onResetInputState = onResetInputState,
+          )
+        }
+        item {
+          TouchMappingCard(
+            library = uiState.touchMappingLibrary,
+            activeSlotsCount = uiState.activeTouchSlotsCount,
+            onToggleEnabled = onToggleTouchMapping,
+            onSelectProfile = onSelectTouchProfile,
+            onOpenEditor = onOpenTouchEditor,
+            onCreateProfile = onCreateTouchProfile,
+            onDeleteProfile = onDeleteTouchProfile,
           )
         }
         item { ModuleReadinessSection(uiState.modules) }
@@ -863,6 +907,8 @@ private fun ConnectedClientWorkspace(
             onBitrateChange = onBitrateChange,
             onLowLatencyChange = onLowLatencyChange,
             onAdaptiveChange = onAdaptiveChange,
+            onSystemPointerCaptureChanged = onSystemPointerCaptureChanged,
+            onWindowFocusLost = onWindowFocusLost,
             onMotionEvent = onMotionEvent,
             onKeyEvent = onKeyEvent,
           )
@@ -873,6 +919,17 @@ private fun ConnectedClientWorkspace(
             onToggleInputForwarding = onToggleInputForwarding,
             onTogglePointerCapture = onTogglePointerCapture,
             onResetInputState = onResetInputState,
+          )
+        }
+        item {
+          TouchMappingCard(
+            library = uiState.touchMappingLibrary,
+            activeSlotsCount = uiState.activeTouchSlotsCount,
+            onToggleEnabled = onToggleTouchMapping,
+            onSelectProfile = onSelectTouchProfile,
+            onOpenEditor = onOpenTouchEditor,
+            onCreateProfile = onCreateTouchProfile,
+            onDeleteProfile = onDeleteTouchProfile,
           )
         }
         item { ModuleReadinessSection(uiState.modules) }
@@ -1037,14 +1094,19 @@ private fun ClientInputStatusCard(
           modifier = Modifier.testTag("client_toggle_input"),
         )
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O || uiState.pointerCaptureEnabled) {
           FilterChip(
             selected = uiState.pointerCaptureEnabled,
             onClick = { onTogglePointerCapture(!uiState.pointerCaptureEnabled) },
-            label = { Text("Захват курсора", style = MaterialTheme.typography.labelMedium) },
+            label = {
+              Text(
+                text = if (uiState.pointerCaptureEnabled) "Освободить мышь (СКМ)" else "Захват курсора (СКМ)",
+                style = MaterialTheme.typography.labelMedium,
+              )
+            },
             colors = FilterChipDefaults.filterChipColors(
-              selectedContainerColor = ElectricCyanContainer,
-              selectedLabelColor = ElectricCyan,
+              selectedContainerColor = CrimsonContainer,
+              selectedLabelColor = CrimsonError,
               containerColor = ObsidianSurfaceHigh,
               labelColor = TextSecondary,
             ),
@@ -1071,6 +1133,28 @@ private fun ClientInputStatusCard(
           )
         }
       }
+
+      Text(
+        text = "Нажмите среднюю кнопку мыши (колёсико), чтобы захватить/освободить курсор. Клик СКМ в игру не передаётся. Автосброс срабатывает при потере фокуса, остановке потока и отключении.",
+        style = MaterialTheme.typography.labelSmall,
+        color = TextSecondary,
+      )
+
+      uiState.pointerCaptureNotice?.let { notice ->
+        Surface(
+          color = ObsidianSurfaceHigh,
+          shape = MaterialTheme.shapes.small,
+          border = BorderStroke(1.dp, ElectricCyan.copy(alpha = 0.45f)),
+          modifier = Modifier.fillMaxWidth(),
+        ) {
+          Text(
+            text = notice,
+            style = MaterialTheme.typography.labelSmall,
+            color = ElectricCyan,
+            modifier = Modifier.padding(8.dp),
+          )
+        }
+      }
     }
   }
 }
@@ -1088,6 +1172,8 @@ private fun ClientVideoStreamCard(
   onBitrateChange: (Int) -> Unit,
   onLowLatencyChange: (Boolean) -> Unit,
   onAdaptiveChange: (Boolean) -> Unit,
+  onSystemPointerCaptureChanged: (Boolean) -> Unit,
+  onWindowFocusLost: () -> Unit,
   onMotionEvent: (MotionEvent, Int, Int) -> Boolean,
   onKeyEvent: (KeyEvent) -> Boolean,
 ) {
@@ -1144,9 +1230,11 @@ private fun ClientVideoStreamCard(
             videoTrack = videoTrack,
             eglContext = eglContext,
             enableInputCapture = uiState.inputForwardingEnabled,
-            pointerCaptureEnabled = false,
+            pointerCaptureEnabled = uiState.pointerCaptureEnabled,
             onMotionEvent = onMotionEvent,
             onKeyEvent = onKeyEvent,
+            onSystemPointerCaptureChanged = onSystemPointerCaptureChanged,
+            onWindowFocusLost = onWindowFocusLost,
             modifier = Modifier.fillMaxSize(),
           )
         } else {

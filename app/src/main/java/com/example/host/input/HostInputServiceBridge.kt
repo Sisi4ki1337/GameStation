@@ -1,6 +1,7 @@
 package com.example.host.input
 
 import android.accessibilityservice.AccessibilityServiceInfo
+import android.accessibilityservice.GestureDescription
 import android.content.ComponentName
 import android.content.Context
 import android.os.Build
@@ -13,6 +14,7 @@ import com.example.core.network.KeyInputDto
 import com.example.core.network.MouseButtonInputDto
 import com.example.core.network.MouseMoveInputDto
 import com.example.core.network.MouseScrollInputDto
+import com.example.core.network.TouchSlotsBatchDto
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -20,8 +22,8 @@ import java.lang.ref.WeakReference
 
 /**
  * Thread-safe bridge between the encrypted WebSocket server and the user-enabled
- * GameStationInputAccessibilityService. Tracks active keys/buttons per client session and
- * ensures clean release on client disconnect or stream stop.
+ * GameStationInputAccessibilityService. Tracks active keys/buttons/touch slots per client session
+ * and ensures clean release on client disconnect or stream stop.
  */
 object HostInputServiceBridge {
 
@@ -31,6 +33,7 @@ object HostInputServiceBridge {
     HostAccessibilityStatus(
       supportsDragContinueApi26 = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O,
       supportsImeKeyEventsApi33 = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU,
+      maxGestureStrokes = runCatching { GestureDescription.getMaxStrokeCount() }.getOrDefault(0),
     ),
   )
   val status: StateFlow<HostAccessibilityStatus> = _status.asStateFlow()
@@ -45,6 +48,7 @@ object HostInputServiceBridge {
       isServiceEnabledInSettings = true,
       supportsDragContinueApi26 = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O,
       supportsImeKeyEventsApi33 = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU,
+      maxGestureStrokes = runCatching { GestureDescription.getMaxStrokeCount() }.getOrDefault(0),
       lastEventSummary = "AccessibilityService подключён и готов к удалённому вводу",
       lastLimitationNotice = null,
     )
@@ -57,6 +61,7 @@ object HostInputServiceBridge {
     resetAll("AccessibilityService отключён")
     _status.value = _status.value.copy(
       isServiceConnected = false,
+      activeTouchSlotsCount = 0,
       lastEventSummary = "AccessibilityService отключён",
     )
   }
@@ -69,6 +74,7 @@ object HostInputServiceBridge {
       isServiceConnected = attached,
       supportsDragContinueApi26 = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O,
       supportsImeKeyEventsApi33 = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU,
+      maxGestureStrokes = runCatching { GestureDescription.getMaxStrokeCount() }.getOrDefault(0),
     )
   }
 
@@ -79,10 +85,15 @@ object HostInputServiceBridge {
       return
     }
     val (cx, cy) = service.handleMouseMove(dto)
+    val summary = if (dto.pointerCaptureActive) {
+      "Обзор (захват мыши): dx=${dto.dx.toInt()}, dy=${dto.dy.toInt()}"
+    } else {
+      "Курсор: ${(cx * 100).toInt()}%, ${(cy * 100).toInt()}%"
+    }
     updateTelemetry(
       cursorX = cx,
       cursorY = cy,
-      summary = "Курсор: ${(cx * 100).toInt()}%, ${(cy * 100).toInt()}%",
+      summary = summary,
       limitation = null,
     )
   }
@@ -132,6 +143,30 @@ object HostInputServiceBridge {
     )
   }
 
+  fun onTouchSlotsBatch(sessionId: String, dto: TouchSlotsBatchDto) {
+    val service = serviceRef?.get()
+    if (service == null) {
+      recordUnavailable("Touch Mapping не выполнен: включите AccessibilityService на HOST")
+      return
+    }
+    val result = service.handleTouchSlotsBatch(dto)
+    val prev = _status.value
+    _status.value = prev.copy(
+      activeTouchSlotsCount = result.activeSlotsCount,
+      eventsProcessed = prev.eventsProcessed + dto.slots.size.toLong(),
+      lastEventSummary = result.summary,
+      lastLimitationNotice = result.limitationNotice ?: prev.lastLimitationNotice,
+    )
+  }
+
+  fun onTouchReset(sessionId: String, reason: String) {
+    serviceRef?.get()?.resetTouchSlots(hideCursor = false)
+    _status.value = _status.value.copy(
+      activeTouchSlotsCount = 0,
+      lastEventSummary = reason,
+    )
+  }
+
   fun onInputSync(sessionId: String, dto: InputStateSyncDto) {
     val delta = tracker.reconcileWithRemote(
       remotePressedKeys = dto.pressedKeys.toSet(),
@@ -145,6 +180,7 @@ object HostInputServiceBridge {
     releaseStaleDelta(delta)
     if (tracker.getPressedKeysSnapshot().isEmpty() && tracker.getPressedButtonsSnapshot().isEmpty()) {
       serviceRef?.get()?.resetOngoingGestures(hideCursor = true)
+      _status.value = _status.value.copy(activeTouchSlotsCount = 0)
     }
   }
 
@@ -155,6 +191,7 @@ object HostInputServiceBridge {
     _status.value = _status.value.copy(
       heldKeysCount = 0,
       heldButtonsCount = 0,
+      activeTouchSlotsCount = 0,
       lastEventSummary = reason,
     )
   }

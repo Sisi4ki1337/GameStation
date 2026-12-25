@@ -39,6 +39,10 @@ object GameStationProtocol {
   const val ACTION_INPUT_RESET = "input_reset"
   const val ACTION_HOST_INPUT_STATUS = "host_input_status"
 
+  // Encrypted Touch Mapping multi-touch gesture actions
+  const val ACTION_TOUCH_SLOTS = "input_touch_slots"
+  const val ACTION_TOUCH_RESET = "input_touch_reset"
+
   val moshi: Moshi = Moshi.Builder()
     .addLast(KotlinJsonAdapterFactory())
     .build()
@@ -184,6 +188,7 @@ data class MouseMoveInputDto(
   val dx: Float = 0f,
   val dy: Float = 0f,
   val isRelative: Boolean = false,
+  val pointerCaptureActive: Boolean = false,
 )
 
 @JsonClass(generateAdapter = true)
@@ -233,6 +238,29 @@ data class HostInputStatusDto(
   val serviceEnabled: Boolean,
   val supportsImeKeyEvents: Boolean,
   val message: String,
+)
+
+@JsonClass(generateAdapter = true)
+data class TouchSlotDto(
+  val slotId: String,
+  val phase: String,
+  val xNorm: Float,
+  val yNorm: Float,
+  val dx: Float = 0f,
+  val dy: Float = 0f,
+  val isCamera: Boolean = false,
+)
+
+@JsonClass(generateAdapter = true)
+data class TouchSlotsBatchDto(
+  val seq: Long,
+  val slots: List<TouchSlotDto>,
+  val hideCursor: Boolean = false,
+)
+
+@JsonClass(generateAdapter = true)
+data class TouchResetDto(
+  val reason: String,
 )
 
 @JsonClass(generateAdapter = true)

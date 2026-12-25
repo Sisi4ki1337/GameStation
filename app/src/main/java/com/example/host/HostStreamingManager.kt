@@ -24,11 +24,13 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import org.webrtc.DataChannel
 import org.webrtc.IceCandidate
 import org.webrtc.MediaConstraints
 import org.webrtc.MediaStream
 import org.webrtc.PeerConnection
+import org.webrtc.RTCStatsReport
 import org.webrtc.RtpParameters
 import org.webrtc.RtpReceiver
 import org.webrtc.RtpSender
@@ -39,6 +41,7 @@ import org.webrtc.VideoCapturer
 import org.webrtc.VideoSource
 import org.webrtc.VideoTrack
 import java.util.concurrent.ConcurrentHashMap
+import kotlin.coroutines.resume
 import kotlin.math.roundToInt
 
 class HostStreamingManager(
@@ -92,6 +95,7 @@ class HostStreamingManager(
     var videoSender: RtpSender?,
     var hasRemoteDescription: Boolean = false,
     val pendingRemoteIce: MutableList<IceCandidate> = mutableListOf(),
+    var lastAppliedBitrateTuple: Triple<Int, Int, Int>? = null,
   )
 
   private val peers = ConcurrentHashMap<String, ClientRtcPeer>()
@@ -116,11 +120,17 @@ class HostStreamingManager(
       captureHeight = h
       if (formatChanged) {
         runCatching {
+          videoSource?.adaptOutputFormat(w, h, newConfig.fps)
           videoCapturer?.changeCaptureFormat(w, h, newConfig.fps)
         }
       }
       peers.values.forEach { peer ->
-        applySenderParameters(peer.videoSender, newConfig, peer.peerConnection)
+        applySenderParameters(
+          sender = peer.videoSender,
+          cfg = newConfig,
+          peer = peer,
+          forceBitrateUpdate = previous.bitrateKbps != newConfig.bitrateKbps,
+        )
       }
       _streamingState.value = state.copy(
         width = w,
@@ -153,9 +163,9 @@ class HostStreamingManager(
       val factory = webRtcFactory.peerConnectionFactory
       val eglContext = webRtcFactory.eglBase.eglBaseContext
       val textureHelper = SurfaceTextureHelper.create("GameStationScreenCapture", eglContext)
-      // In low-latency gaming mode, treat as real-time video so libwebrtc maintains 30/60 FPS
-      // without slideshow bitrate throttling.
+      // In low-latency gaming mode, disable screencast throttle so libwebrtc preserves target FPS
       val source = factory.createVideoSource(/* isScreencast = */ !currentConfig.lowLatencyMode)
+      source.adaptOutputFormat(w, h, currentConfig.fps)
 
       val capturer = ScreenCapturerAndroid(
         permissionData,
@@ -177,6 +187,7 @@ class HostStreamingManager(
               captureWidth = newW
               captureHeight = newH
               runCatching {
+                videoSource?.adaptOutputFormat(newW, newH, effectiveConfig.fps)
                 videoCapturer?.changeCaptureFormat(newW, newH, effectiveConfig.fps)
               }
               val cur = _streamingState.value
@@ -263,7 +274,7 @@ class HostStreamingManager(
             copy
           }
           queued.forEach { peer.peerConnection.addIceCandidate(it) }
-          applySenderParameters(peer.videoSender, effectiveConfig, peer.peerConnection)
+          applySenderParameters(peer.videoSender, effectiveConfig, peer, forceBitrateUpdate = true)
         }
 
         override fun onSetFailure(error: String) {
@@ -363,13 +374,14 @@ class HostStreamingManager(
     ) ?: return
 
     val sender = pc.addTrack(track, listOf("gamestation_stream"))
-    applySenderParameters(sender, cfg, pc)
-
-    peers[sessionId] = ClientRtcPeer(
+    val clientPeer = ClientRtcPeer(
       sessionId = sessionId,
       peerConnection = pc,
       videoSender = sender,
     )
+    applySenderParameters(sender, cfg, clientPeer, forceBitrateUpdate = true)
+
+    peers[sessionId] = clientPeer
     updateActivePeerCount()
     createAndSendOffer(sessionId, restartIce = false)
   }
@@ -419,19 +431,20 @@ class HostStreamingManager(
   private fun applySenderParameters(
     sender: RtpSender?,
     cfg: StreamConfig,
-    peerConnection: PeerConnection? = null,
+    peer: ClientRtcPeer,
+    forceBitrateUpdate: Boolean = false,
   ) {
     val maxBps = cfg.bitrateKbps.coerceIn(1000, 20_000) * 1000
     val minBps = (maxBps / 3).coerceAtLeast(500_000)
-    val startBps = ((maxBps * 3) / 4).coerceIn(minBps, maxBps)
+    val startBps = ((maxBps * 4) / 5).coerceIn(minBps, maxBps)
 
     if (sender != null) {
       runCatching {
         val params = sender.parameters
-        params.degradationPreference = if (cfg.lowLatencyMode) {
-          RtpParameters.DegradationPreference.MAINTAIN_FRAMERATE
-        } else {
-          RtpParameters.DegradationPreference.BALANCED
+        params.degradationPreference = when {
+          cfg.lowLatencyMode && !cfg.adaptiveQuality -> RtpParameters.DegradationPreference.MAINTAIN_RESOLUTION
+          cfg.lowLatencyMode -> RtpParameters.DegradationPreference.MAINTAIN_FRAMERATE
+          else -> RtpParameters.DegradationPreference.BALANCED
         }
         params.encodings.forEach { enc ->
           enc.maxBitrateBps = maxBps
@@ -439,6 +452,9 @@ class HostStreamingManager(
           enc.maxFramerate = cfg.fps
           enc.bitratePriority = 4.0
           enc.networkPriority = 3
+          if (!cfg.adaptiveQuality) {
+            enc.scaleResolutionDownBy = 1.0
+          }
           if (cfg.lowLatencyMode) {
             enc.numTemporalLayers = 1
           }
@@ -446,8 +462,12 @@ class HostStreamingManager(
         sender.parameters = params
       }
     }
-    runCatching {
-      peerConnection?.setBitrate(minBps, startBps, maxBps)
+    val tuple = Triple(minBps, startBps, maxBps)
+    if (forceBitrateUpdate || peer.lastAppliedBitrateTuple != tuple) {
+      peer.lastAppliedBitrateTuple = tuple
+      runCatching {
+        peer.peerConnection.setBitrate(minBps, startBps, maxBps)
+      }
     }
   }
 
@@ -457,130 +477,199 @@ class HostStreamingManager(
     lastFramesEncoded = 0L
     lastEncodeTimeSec = 0.0
     lastPacketsLost = 0L
-    lastStatsTimeMs = System.currentTimeMillis()
+    lastStatsTimeMs = 0L
     statsJob = scope.launch {
       while (isActive && _streamingState.value is HostStreamingState.Streaming) {
         val peer = peers.values.firstOrNull()
         if (peer != null) {
-          peer.peerConnection.getStats { report ->
-            var bytesSent = 0L
-            var framesEncoded = 0L
-            var encodeTimeSec = 0.0
-            var fps = 0
-            var width = captureWidth
-            var height = captureHeight
-            var encoder = ""
-            var limitationReason = ""
-            var rttMs: Long? = null
-            var remotePacketsLost = 0L
-            var remoteFractionLost: Double? = null
-            var jitterMs: Double? = null
-
-            report.statsMap.values.forEach { stat ->
-              val members = stat.members
-              when (stat.type) {
-                "outbound-rtp" -> {
-                  val kind = members["kind"]?.toString() ?: members["mediaType"]?.toString()
-                  if (kind == "video") {
-                    bytesSent = (members["bytesSent"] as? Number)?.toLong() ?: bytesSent
-                    framesEncoded = (members["framesEncoded"] as? Number)?.toLong() ?: framesEncoded
-                    encodeTimeSec = (members["totalEncodeTime"] as? Number)?.toDouble() ?: encodeTimeSec
-                    fps = (members["framesPerSecond"] as? Number)?.toDouble()?.roundToInt() ?: fps
-                    width = (members["frameWidth"] as? Number)?.toInt() ?: width
-                    height = (members["frameHeight"] as? Number)?.toInt() ?: height
-                    encoder = members["encoderImplementation"]?.toString().orEmpty()
-                    limitationReason = members["qualityLimitationReason"]?.toString().orEmpty()
-                  }
-                }
-                "remote-inbound-rtp" -> {
-                  val kind = members["kind"]?.toString() ?: members["mediaType"]?.toString()
-                  if (kind == "video") {
-                    val rttSec = (members["roundTripTime"] as? Number)?.toDouble()
-                    if (rttSec != null && rttSec >= 0.0) {
-                      rttMs = (rttSec * 1000.0).roundToInt().toLong()
-                    }
-                    remotePacketsLost = (members["packetsLost"] as? Number)?.toLong() ?: remotePacketsLost
-                    remoteFractionLost = (members["fractionLost"] as? Number)?.toDouble()
-                    val j = (members["jitter"] as? Number)?.toDouble()
-                    if (j != null && j >= 0.0) {
-                      jitterMs = j * 1000.0
-                    }
-                  }
-                }
-                "candidate-pair" -> {
-                  val state = members["state"]?.toString()
-                  val nominated = members["nominated"] as? Boolean ?: false
-                  if (state == "succeeded" || nominated) {
-                    val cRttSec = (members["currentRoundTripTime"] as? Number)?.toDouble()
-                    if (cRttSec != null && cRttSec >= 0.0 && rttMs == null) {
-                      rttMs = (cRttSec * 1000.0).roundToInt().toLong()
-                    }
-                  }
-                }
-              }
-            }
-
-            val now = System.currentTimeMillis()
-            val dtMs = (now - lastStatsTimeMs).coerceAtLeast(1L)
-            val kbps = if (lastBytesSent > 0L && bytesSent >= lastBytesSent) {
-              (((bytesSent - lastBytesSent) * 8.0) / dtMs).roundToInt()
-            } else {
-              0
-            }
-            val avgEncodeMs = if (lastFramesEncoded > 0L && framesEncoded > lastFramesEncoded) {
-              val dFrames = (framesEncoded - lastFramesEncoded).toDouble()
-              val dSec = (encodeTimeSec - lastEncodeTimeSec).coerceAtLeast(0.0)
-              (dSec / dFrames) * 1000.0
-            } else {
-              null
-            }
-            val packetDelta = (remotePacketsLost - lastPacketsLost).coerceAtLeast(0L)
-            val lossPercent = remoteFractionLost?.let { (it * 100.0).coerceIn(0.0, 100.0) } ?: 0.0
-
-            lastBytesSent = bytesSent
-            lastFramesEncoded = framesEncoded
-            lastEncodeTimeSec = encodeTimeSec
-            lastPacketsLost = remotePacketsLost
-            lastStatsTimeMs = now
-
-            if (_config.value.adaptiveQuality) {
-              evaluateAdaptiveQuality(
-                rttMs = rttMs,
-                lossPercent = lossPercent,
-                lostDelta = packetDelta,
-                limitationReason = limitationReason,
-              )
-            }
-
-            val resolvedImpl = encoder.ifBlank {
-              if (webRtcFactory.hardwareSupport.hasHardwareH264Encoder) "MediaCodec H.264" else "H.264"
-            }
-            val hwClass = WebRtcFactoryHolder.classifyCodecImplementation(encoder)
-              ?: if (encoder.isBlank()) webRtcFactory.hardwareSupport.hasHardwareH264Encoder else null
-
-            _stats.value = _stats.value.copy(
-              fps = fps,
-              bitrateKbps = kbps,
-              width = width,
-              height = height,
-              codecName = resolvedImpl,
-              isHardwareCodec = hwClass,
-              codecDetail = encoder,
-              iceState = peer.peerConnection.iceConnectionState().name,
-              packetsLost = remotePacketsLost,
-              packetLossPercent = lossPercent,
-              rttMs = rttMs,
-              jitterMs = jitterMs,
-              processingTimeMs = avgEncodeMs,
-              qualityLimitationReason = limitationReason,
-              adaptiveNote = adaptiveNote,
-            )
+          val report = collectStatsReport(peer.peerConnection)
+          if (report != null && isActive) {
+            processHostStatsReport(peer, report)
           }
         }
         val intervalMs = if (effectiveConfig.lowLatencyMode) 500L else 1000L
         delay(intervalMs)
       }
     }
+  }
+
+  private suspend fun collectStatsReport(pc: PeerConnection): RTCStatsReport? =
+    suspendCancellableCoroutine { cont ->
+      runCatching {
+        pc.getStats { report ->
+          if (cont.isActive) cont.resume(report)
+        }
+      }.onFailure {
+        if (cont.isActive) cont.resume(null)
+      }
+    }
+
+  private fun processHostStatsReport(peer: ClientRtcPeer, report: RTCStatsReport) {
+    val statsMap = report.statsMap
+    var bytesSent = 0L
+    var framesEncoded = 0L
+    var encodeTimeSec = 0.0
+    var fps = 0
+    var width = captureWidth
+    var height = captureHeight
+    var encoder = ""
+    var codecId: String? = null
+    var limitationReason = ""
+    var keyFramesEncoded = 0L
+    var nackCount = 0L
+    var pliCount = 0L
+    var targetBitrateBps = 0L
+    var rttMs: Long? = null
+    var remotePacketsLost = 0L
+    var remoteFractionLost: Double? = null
+    var jitterMs: Double? = null
+    var selectedPairId: String? = null
+    var candidateType = ""
+
+    statsMap.values.forEach { stat ->
+      val members = stat.members
+      when (stat.type) {
+        "transport" -> {
+          selectedPairId = members["selectedCandidatePairId"]?.toString() ?: selectedPairId
+        }
+        "outbound-rtp" -> {
+          val kind = members["kind"]?.toString() ?: members["mediaType"]?.toString()
+          if (kind == "video") {
+            bytesSent = (members["bytesSent"] as? Number)?.toLong() ?: bytesSent
+            framesEncoded = (members["framesEncoded"] as? Number)?.toLong() ?: framesEncoded
+            encodeTimeSec = (members["totalEncodeTime"] as? Number)?.toDouble() ?: encodeTimeSec
+            fps = (members["framesPerSecond"] as? Number)?.toDouble()?.roundToInt() ?: fps
+            width = (members["frameWidth"] as? Number)?.toInt() ?: width
+            height = (members["frameHeight"] as? Number)?.toInt() ?: height
+            encoder = members["encoderImplementation"]?.toString().orEmpty()
+            codecId = members["codecId"]?.toString() ?: codecId
+            limitationReason = members["qualityLimitationReason"]?.toString().orEmpty()
+            keyFramesEncoded = (members["keyFramesEncoded"] as? Number)?.toLong() ?: keyFramesEncoded
+            nackCount = (members["nackCount"] as? Number)?.toLong() ?: nackCount
+            pliCount = (members["pliCount"] as? Number)?.toLong() ?: pliCount
+            targetBitrateBps = (members["targetBitrate"] as? Number)?.toLong() ?: targetBitrateBps
+          }
+        }
+        "remote-inbound-rtp" -> {
+          val kind = members["kind"]?.toString() ?: members["mediaType"]?.toString()
+          if (kind == "video") {
+            val rttSec = (members["roundTripTime"] as? Number)?.toDouble()
+            if (rttSec != null && rttSec >= 0.0) {
+              rttMs = (rttSec * 1000.0).roundToInt().toLong()
+            }
+            remotePacketsLost = (members["packetsLost"] as? Number)?.toLong() ?: remotePacketsLost
+            remoteFractionLost = (members["fractionLost"] as? Number)?.toDouble()
+            val j = (members["jitter"] as? Number)?.toDouble()
+            if (j != null && j >= 0.0) {
+              jitterMs = j * 1000.0
+            }
+          }
+        }
+      }
+    }
+
+    // Active transport candidate-pair RTT & candidate type (avoid stale candidate pairs)
+    val selectedPairStat = selectedPairId?.let { statsMap[it] }
+      ?: statsMap.values.firstOrNull { stat ->
+        stat.type == "candidate-pair" &&
+          (stat.members["nominated"] as? Boolean == true) &&
+          (stat.members["writable"] as? Boolean == true || stat.members["state"]?.toString() == "succeeded")
+      }
+    if (selectedPairStat != null) {
+      val cRttSec = (selectedPairStat.members["currentRoundTripTime"] as? Number)?.toDouble()
+      if (cRttSec != null && cRttSec >= 0.0 && rttMs == null) {
+        rttMs = (cRttSec * 1000.0).roundToInt().toLong()
+      }
+      val localCandId = selectedPairStat.members["localCandidateId"]?.toString()
+      val localCand = localCandId?.let { statsMap[it] }
+      candidateType = localCand?.members?.get("candidateType")?.toString().orEmpty()
+    }
+
+    val codecMime = codecId?.let { statsMap[it]?.members?.get("mimeType")?.toString() }
+      ?.removePrefix("video/")
+      .orEmpty()
+
+    val now = System.currentTimeMillis()
+    val kbps: Int
+    val avgEncodeMs: Double?
+    val computedFps: Int
+
+    if (lastStatsTimeMs > 0L) {
+      val dtMs = (now - lastStatsTimeMs).coerceAtLeast(1L)
+      kbps = if (bytesSent >= lastBytesSent) {
+        (((bytesSent - lastBytesSent) * 8.0) / dtMs).roundToInt()
+      } else {
+        0
+      }
+      computedFps = if (fps > 0) {
+        fps
+      } else if (framesEncoded >= lastFramesEncoded) {
+        (((framesEncoded - lastFramesEncoded) * 1000.0) / dtMs).roundToInt()
+      } else {
+        0
+      }
+      avgEncodeMs = if (framesEncoded > lastFramesEncoded) {
+        val dFrames = (framesEncoded - lastFramesEncoded).toDouble()
+        val dSec = (encodeTimeSec - lastEncodeTimeSec).coerceAtLeast(0.0)
+        (dSec / dFrames) * 1000.0
+      } else {
+        null
+      }
+    } else {
+      kbps = 0
+      computedFps = fps
+      avgEncodeMs = null
+    }
+
+    val packetDelta = (remotePacketsLost - lastPacketsLost).coerceAtLeast(0L)
+    val lossPercent = remoteFractionLost?.let { (it * 100.0).coerceIn(0.0, 100.0) } ?: 0.0
+
+    lastBytesSent = bytesSent
+    lastFramesEncoded = framesEncoded
+    lastEncodeTimeSec = encodeTimeSec
+    lastPacketsLost = remotePacketsLost
+    lastStatsTimeMs = now
+
+    if (_config.value.adaptiveQuality) {
+      evaluateAdaptiveQuality(
+        rttMs = rttMs,
+        lossPercent = lossPercent,
+        lostDelta = packetDelta,
+        limitationReason = limitationReason,
+      )
+    }
+
+    // Honest codec classification — never claim HW if encoderImplementation is unknown
+    val hwClass = WebRtcFactoryHolder.classifyCodecImplementation(encoder)
+    val resolvedImpl = when {
+      encoder.isNotBlank() -> encoder
+      codecMime.isNotBlank() -> codecMime
+      else -> "Не определён"
+    }
+
+    _stats.value = _stats.value.copy(
+      fps = computedFps,
+      bitrateKbps = kbps,
+      targetBitrateKbps = if (targetBitrateBps > 0L) (targetBitrateBps / 1000L).toInt() else effectiveConfig.bitrateKbps,
+      width = width,
+      height = height,
+      codecName = resolvedImpl,
+      codecMimeType = codecMime,
+      isHardwareCodec = hwClass,
+      codecDetail = encoder,
+      iceState = peer.peerConnection.iceConnectionState().name,
+      candidateType = candidateType,
+      packetsLost = remotePacketsLost,
+      packetLossPercent = lossPercent,
+      rttMs = rttMs,
+      jitterMs = jitterMs,
+      processingTimeMs = avgEncodeMs,
+      keyFramesCount = keyFramesEncoded,
+      nackCount = nackCount,
+      pliCount = pliCount,
+      qualityLimitationReason = limitationReason,
+      adaptiveNote = adaptiveNote,
+    )
   }
 
   private fun evaluateAdaptiveQuality(
@@ -591,13 +680,13 @@ class HostStreamingManager(
   ) {
     val target = _config.value
     val current = effectiveConfig
-    val congested = lossPercent > 3.0 || lostDelta >= 5 || (rttMs != null && rttMs > 90L) ||
+    val congested = lossPercent > 3.5 || lostDelta >= 8 || (rttMs != null && rttMs > 110L) ||
       limitationReason.equals("bandwidth", ignoreCase = true)
 
     if (congested) {
       congestionStreak++
       healthyStreak = 0
-      if (congestionStreak >= 2) {
+      if (congestionStreak >= 3) {
         congestionStreak = 0
         var updated = current
         var changed = false
@@ -619,13 +708,13 @@ class HostStreamingManager(
           applyEffectiveAdaptiveConfig(updated)
         }
       }
-    } else if (lossPercent < 0.8 && (rttMs == null || rttMs < 40L) &&
+    } else if (lossPercent < 0.8 && (rttMs == null || rttMs < 45L) &&
       !limitationReason.equals("bandwidth", ignoreCase = true)
     ) {
       congestionStreak = 0
       if (current != target) {
         healthyStreak++
-        if (healthyStreak >= 6) {
+        if (healthyStreak >= 8) {
           healthyStreak = 0
           val updated = when {
             current.resolution != target.resolution ->
@@ -633,7 +722,7 @@ class HostStreamingManager(
             current.fps != target.fps ->
               current.copy(fps = target.fps)
             current.bitrateKbps < target.bitrateKbps -> {
-              val raised = ((current.bitrateKbps * 115) / 100)
+              val raised = ((current.bitrateKbps * 120) / 100)
                 .coerceAtMost(target.bitrateKbps)
               current.copy(bitrateKbps = raised)
             }
@@ -660,11 +749,17 @@ class HostStreamingManager(
       captureWidth = w
       captureHeight = h
       runCatching {
+        videoSource?.adaptOutputFormat(w, h, updated.fps)
         videoCapturer?.changeCaptureFormat(w, h, updated.fps)
       }
     }
     peers.values.forEach { peer ->
-      applySenderParameters(peer.videoSender, updated, peer.peerConnection)
+      applySenderParameters(
+        sender = peer.videoSender,
+        cfg = updated,
+        peer = peer,
+        forceBitrateUpdate = previous.bitrateKbps != updated.bitrateKbps,
+      )
     }
     val state = _streamingState.value
     if (state is HostStreamingState.Streaming) {

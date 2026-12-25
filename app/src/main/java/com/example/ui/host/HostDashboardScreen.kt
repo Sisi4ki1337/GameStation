@@ -383,7 +383,7 @@ private fun HostAccessibilityInputCard(
 
       Text(
         text = if (status.isServiceConnected) {
-          "Служба подключена. Обработано событий: ${status.eventsProcessed} • Зажато клавиш/кнопок: ${status.heldKeysCount + status.heldButtonsCount}. Последнее: ${status.lastEventSummary}"
+          "Служба подключена. Обработано событий: ${status.eventsProcessed} • Зажато клавиш/кнопок: ${status.heldKeysCount + status.heldButtonsCount} • Тач-слотов: ${status.activeTouchSlotsCount}/${status.maxGestureStrokes}. Последнее: ${status.lastEventSummary}"
         } else {
           "Как включить без root и ADB:\n1. Нажмите кнопку ниже «Открыть настройки Accessibility».\n2. Выберите «Скачанные приложения» / «Специальные возможности».\n3. Включите «GameStation Удалённый ввод» и подтвердите разрешение."
         },

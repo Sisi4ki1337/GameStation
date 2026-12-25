@@ -3,27 +3,36 @@ package com.example.client.input
 import android.content.Context
 import android.hardware.input.InputManager
 import android.os.Build
+import android.os.SystemClock
 import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
 import com.example.core.input.MouseButtons
 import com.example.core.input.RemoteInputStateTracker
-import com.example.core.model.InputDeviceStatus
-import com.example.core.model.RemoteHostInputStatus
+import com.example.core.input.TouchMappingEvaluator
+import com.example.core.input.TouchMappingLibrary
 import com.example.core.network.InputResetDto
 import com.example.core.network.InputStateSyncDto
 import com.example.core.network.KeyInputDto
 import com.example.core.network.MouseButtonInputDto
 import com.example.core.network.MouseMoveInputDto
 import com.example.core.network.MouseScrollInputDto
+import com.example.core.network.TouchResetDto
+import com.example.core.network.TouchSlotsBatchDto
+import com.example.core.model.InputDeviceStatus
+import com.example.core.model.RemoteHostInputStatus
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
 /**
- * Captures physical USB/Bluetooth keyboards and mice (as well as screen cursor/touch input)
- * on CLIENT, maintains synchronized key/button state, coalesces mouse moves for low latency,
- * and dispatches encrypted input commands through ClientSessionController.
+ * Captures physical USB/Bluetooth keyboards and mice (and screen touch/cursor input) on CLIENT:
+ * - Toggles Pointer Capture on middle mouse button click (wheel press) WITHOUT forwarding the
+ *   middle click into the game or HOST.
+ * - Accumulates relative (dx, dy) deltas during capture so 120 Hz throttling never drops motion.
+ * - Routes mapped keys/mouse/camera deltas through TouchMappingEvaluator into multi-touch batches.
+ * - Releases stuck mouse buttons, keys, and touch slots on capture exit, focus loss, stream stop,
+ *   or disconnect.
  */
 class ClientInputManager(context: Context) {
 
@@ -34,14 +43,20 @@ class ClientInputManager(context: Context) {
     fun sendKey(dto: KeyInputDto)
     fun sendStateSync(dto: InputStateSyncDto)
     fun sendInputReset(dto: InputResetDto)
+    fun sendTouchSlots(dto: TouchSlotsBatchDto) = Unit
+    fun sendTouchReset(dto: TouchResetDto) = Unit
   }
 
   private val appContext = context.applicationContext
   private val inputManager = appContext.getSystemService(Context.INPUT_SERVICE) as? InputManager
   private val tracker = RemoteInputStateTracker()
+  private val touchEvaluator = TouchMappingEvaluator()
 
   @Volatile
   var transportDelegate: TransportDelegate? = null
+
+  @Volatile
+  var touchMappingProvider: () -> TouchMappingLibrary = { TouchMappingLibrary() }
 
   private val _deviceStatus = MutableStateFlow(scanConnectedInputDevices())
   val deviceStatus: StateFlow<InputDeviceStatus> = _deviceStatus.asStateFlow()
@@ -52,17 +67,33 @@ class ClientInputManager(context: Context) {
   private val _pointerCaptureEnabled = MutableStateFlow(false)
   val pointerCaptureEnabled: StateFlow<Boolean> = _pointerCaptureEnabled.asStateFlow()
 
+  private val _pointerCaptureNotice = MutableStateFlow<String?>(null)
+  val pointerCaptureNotice: StateFlow<String?> = _pointerCaptureNotice.asStateFlow()
+
   private val _remoteHostStatus = MutableStateFlow(RemoteHostInputStatus())
   val remoteHostStatus: StateFlow<RemoteHostInputStatus> = _remoteHostStatus.asStateFlow()
 
   private val _heldInputsCount = MutableStateFlow(0)
   val heldInputsCount: StateFlow<Int> = _heldInputsCount.asStateFlow()
 
+  private val _activeTouchSlotsCount = MutableStateFlow(0)
+  val activeTouchSlotsCount: StateFlow<Int> = _activeTouchSlotsCount.asStateFlow()
+
   private var lastMouseMoveSentMs: Long = 0L
   private var lastNormX: Float = 0.5f
   private var lastNormY: Float = 0.5f
   private var lastButtonStateMask: Int = 0
+  private var pendingRelDx: Float = 0f
+  private var pendingRelDy: Float = 0f
+  private var middleButtonDownForToggle: Boolean = false
   private var deviceListenerRegistered: Boolean = false
+  private var currentClockMs: () -> Long = {
+    runCatching { SystemClock.uptimeMillis() }.getOrElse { System.currentTimeMillis() }
+  }
+
+  internal fun setClockForTests(clock: () -> Long) {
+    currentClockMs = clock
+  }
 
   private val deviceListener = object : InputManager.InputDeviceListener {
     override fun onInputDeviceAdded(deviceId: Int) = refreshDevices()
@@ -96,12 +127,70 @@ class ClientInputManager(context: Context) {
   fun setInputForwardingEnabled(enabled: Boolean) {
     _inputForwardingEnabled.value = enabled
     if (!enabled) {
+      emergencyReleasePointerCapture("Передача ввода выключена на CLIENT")
       resetAll("Передача ввода выключена на CLIENT")
     }
   }
 
-  fun setPointerCaptureEnabled(enabled: Boolean) {
+  fun setPointerCaptureEnabled(enabled: Boolean, reason: String? = null) {
+    val wasEnabled = _pointerCaptureEnabled.value
+    if (wasEnabled == enabled) {
+      if (!enabled) {
+        releaseMouseButtonsAndCamera(reason ?: "Захват мыши снят")
+      }
+      return
+    }
+
+    // Release any held mouse buttons before mode switch so nothing stays stuck
+    releaseMouseButtonsAndCamera(
+      if (enabled) "Переключение в режим захвата мыши" else (reason ?: "Захват мыши освобождён"),
+    )
+    pendingRelDx = 0f
+    pendingRelDy = 0f
     _pointerCaptureEnabled.value = enabled
+    _pointerCaptureNotice.value = reason ?: if (enabled) {
+      "Мышь захвачена (СКМ — освободить)"
+    } else {
+      "Мышь освобождена"
+    }
+  }
+
+  fun togglePointerCaptureByMiddleClick(): Boolean {
+    val next = !_pointerCaptureEnabled.value
+    setPointerCaptureEnabled(
+      enabled = next,
+      reason = if (next) {
+        "Захват мыши включён (колёсико)"
+      } else {
+        "Захват мыши отключён (колёсико)"
+      },
+    )
+    return next
+  }
+
+  fun onSystemPointerCaptureChanged(hasCapture: Boolean) {
+    if (!hasCapture && _pointerCaptureEnabled.value) {
+      setPointerCaptureEnabled(false, "Система освободила захват мыши")
+    }
+  }
+
+  fun onWindowFocusLost() {
+    if (_pointerCaptureEnabled.value) {
+      emergencyReleasePointerCapture("Потеря фокуса окна")
+    }
+    resetAll("Потеря фокуса окна")
+  }
+
+  fun emergencyReleasePointerCapture(reason: String) {
+    val hadCapture = _pointerCaptureEnabled.value
+    _pointerCaptureEnabled.value = false
+    middleButtonDownForToggle = false
+    pendingRelDx = 0f
+    pendingRelDy = 0f
+    releaseMouseButtonsAndCamera(reason)
+    if (hadCapture) {
+      _pointerCaptureNotice.value = "Мышь освобождена: $reason"
+    }
   }
 
   fun updateRemoteHostStatus(status: RemoteHostInputStatus) {
@@ -116,13 +205,9 @@ class ClientInputManager(context: Context) {
     if (!_inputForwardingEnabled.value) return false
     if (viewWidth <= 0 || viewHeight <= 0) return false
 
-    val isMouse = event.isFromSource(InputDevice.SOURCE_MOUSE) ||
-      (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
-        event.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE)) ||
-      event.getToolType(0) == MotionEvent.TOOL_TYPE_MOUSE
-
-    val isRelative = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
-      event.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE)
+    val isMouse = isMouseEvent(event)
+    val isRelative = isRelativeMouseEvent(event)
+    val captureActive = _pointerCaptureEnabled.value || isRelative
 
     val normX = (event.x / viewWidth.toFloat()).coerceIn(0f, 1f)
     val normY = (event.y / viewHeight.toFloat()).coerceIn(0f, 1f)
@@ -130,24 +215,31 @@ class ClientInputManager(context: Context) {
     return when (event.actionMasked) {
       MotionEvent.ACTION_HOVER_MOVE,
       MotionEvent.ACTION_MOVE -> {
-        val dx = if (isRelative) event.x else (normX - lastNormX) * viewWidth
-        val dy = if (isRelative) event.y else (normY - lastNormY) * viewHeight
-        if (!isRelative) {
+        val rawDx: Float
+        val rawDy: Float
+        if (isRelative) {
+          rawDx = event.x
+          rawDy = event.y
+        } else {
+          rawDx = (normX - lastNormX) * viewWidth
+          rawDy = (normY - lastNormY) * viewHeight
           lastNormX = normX
           lastNormY = normY
-        } else {
-          lastNormX = (lastNormX + dx / viewWidth.toFloat()).coerceIn(0f, 1f)
-          lastNormY = (lastNormY + dy / viewHeight.toFloat()).coerceIn(0f, 1f)
         }
-        throttledSendMouseMove(
-          xNorm = lastNormX,
-          yNorm = lastNormY,
-          dx = dx,
-          dy = dy,
-          isRelative = isRelative,
-        )
+
+        if (captureActive) {
+          handleCapturedRelativeMove(rawDx, rawDy, viewWidth, viewHeight)
+        } else {
+          throttledSendCursorMove(
+            xNorm = lastNormX,
+            yNorm = lastNormY,
+            dx = rawDx,
+            dy = rawDy,
+          )
+        }
         true
       }
+
       MotionEvent.ACTION_SCROLL -> {
         val scrollY = event.getAxisValue(MotionEvent.AXIS_VSCROLL)
         val scrollX = event.getAxisValue(MotionEvent.AXIS_HSCROLL)
@@ -166,6 +258,7 @@ class ClientInputManager(context: Context) {
         )
         true
       }
+
       MotionEvent.ACTION_BUTTON_PRESS -> {
         val btn = mapAndroidButton(event.actionButton)
         lastButtonStateMask = event.buttonState
@@ -173,9 +266,14 @@ class ClientInputManager(context: Context) {
           lastNormX = normX
           lastNormY = normY
         }
-        sendMouseButton(btn, isDown = true, xNorm = lastNormX, yNorm = lastNormY)
+        if (btn == MouseButtons.MIDDLE) {
+          consumeMiddleButtonPress()
+          return true
+        }
+        dispatchMouseButton(btn, isDown = true, xNorm = lastNormX, yNorm = lastNormY)
         true
       }
+
       MotionEvent.ACTION_BUTTON_RELEASE -> {
         val btn = mapAndroidButton(event.actionButton)
         lastButtonStateMask = event.buttonState
@@ -183,9 +281,14 @@ class ClientInputManager(context: Context) {
           lastNormX = normX
           lastNormY = normY
         }
-        sendMouseButton(btn, isDown = false, xNorm = lastNormX, yNorm = lastNormY)
+        if (btn == MouseButtons.MIDDLE) {
+          middleButtonDownForToggle = false
+          return true
+        }
+        dispatchMouseButton(btn, isDown = false, xNorm = lastNormX, yNorm = lastNormY)
         true
       }
+
       MotionEvent.ACTION_DOWN -> {
         val btn = if (isMouse && event.buttonState != 0) {
           diffButtonFromMask(event.buttonState, pressed = true)
@@ -197,9 +300,14 @@ class ClientInputManager(context: Context) {
           lastNormX = normX
           lastNormY = normY
         }
-        sendMouseButton(btn, isDown = true, xNorm = lastNormX, yNorm = lastNormY)
+        if (btn == MouseButtons.MIDDLE) {
+          consumeMiddleButtonPress()
+          return true
+        }
+        dispatchMouseButton(btn, isDown = true, xNorm = lastNormX, yNorm = lastNormY)
         true
       }
+
       MotionEvent.ACTION_UP,
       MotionEvent.ACTION_CANCEL -> {
         val btn = if (isMouse && lastButtonStateMask != 0) {
@@ -212,16 +320,24 @@ class ClientInputManager(context: Context) {
           lastNormX = normX
           lastNormY = normY
         }
-        sendMouseButton(btn, isDown = false, xNorm = lastNormX, yNorm = lastNormY)
+        if (btn == MouseButtons.MIDDLE) {
+          middleButtonDownForToggle = false
+          return true
+        }
+        if (event.actionMasked == MotionEvent.ACTION_CANCEL) {
+          releaseMouseButtonsAndCamera("Отмена события мыши/касания")
+        } else {
+          dispatchMouseButton(btn, isDown = false, xNorm = lastNormX, yNorm = lastNormY)
+        }
         true
       }
+
       else -> false
     }
   }
 
   fun handleKeyEvent(event: KeyEvent): Boolean {
     if (!_inputForwardingEnabled.value) return false
-    // Keep Android TV / system Back or Volume controls functional locally unless forwarded explicitly
     val keyCode = event.keyCode
     if (keyCode == KeyEvent.KEYCODE_VOLUME_UP ||
       keyCode == KeyEvent.KEYCODE_VOLUME_DOWN ||
@@ -237,8 +353,28 @@ class ClientInputManager(context: Context) {
       else -> return false
     }
 
+    // Track key state strictly to prevent stuck keys
     if (isDown && event.repeatCount == 0 && keyCode in tracker.getPressedKeysSnapshot()) {
       return true
+    }
+
+    val library = touchMappingProvider()
+    if (library.enabled) {
+      val mapped = touchEvaluator.processKey(library.activeProfile(), keyCode, isDown)
+      if (mapped.consumed) {
+        tracker.onKeyChanged(keyCode, isDown)
+        refreshHeldCount()
+        if (mapped.slots.isNotEmpty()) {
+          transportDelegate?.sendTouchSlots(
+            TouchSlotsBatchDto(
+              seq = tracker.nextSequence(),
+              slots = mapped.slots,
+              hideCursor = _pointerCaptureEnabled.value,
+            ),
+          )
+        }
+        return true
+      }
     }
 
     tracker.onKeyChanged(keyCode, isDown)
@@ -273,18 +409,139 @@ class ClientInputManager(context: Context) {
   }
 
   fun resetAll(reason: String = "Сброс состояний ввода") {
-    val delta = tracker.resetAll()
+    val hadCapture = _pointerCaptureEnabled.value
+    _pointerCaptureEnabled.value = false
+    middleButtonDownForToggle = false
+    pendingRelDx = 0f
+    pendingRelDy = 0f
+    val profile = touchMappingProvider().activeProfile()
+    val touchUps = touchEvaluator.resetAll(profile)
+    tracker.resetAll()
     lastButtonStateMask = 0
     refreshHeldCount()
-    if (delta.keysToRelease.isNotEmpty() || delta.buttonsToRelease.isNotEmpty()) {
-      transportDelegate?.sendInputReset(InputResetDto(reason = reason))
-    } else {
-      transportDelegate?.sendInputReset(InputResetDto(reason = reason))
+    if (touchUps.isNotEmpty()) {
+      transportDelegate?.sendTouchSlots(
+        TouchSlotsBatchDto(
+          seq = tracker.nextSequence(),
+          slots = touchUps,
+          hideCursor = false,
+        ),
+      )
+    }
+    transportDelegate?.sendTouchReset(TouchResetDto(reason = reason))
+    transportDelegate?.sendInputReset(InputResetDto(reason = reason))
+    if (hadCapture) {
+      _pointerCaptureNotice.value = "Мышь освобождена: $reason"
     }
   }
 
-  private fun sendMouseButton(button: Int, isDown: Boolean, xNorm: Float, yNorm: Float) {
-    if (button == 0) return
+  private fun consumeMiddleButtonPress() {
+    // Latch prevents duplicate ACTION_BUTTON_PRESS + ACTION_DOWN for the same wheel click
+    if (!middleButtonDownForToggle) {
+      middleButtonDownForToggle = true
+      togglePointerCaptureByMiddleClick()
+    }
+  }
+
+  private fun handleCapturedRelativeMove(
+    dx: Float,
+    dy: Float,
+    viewWidth: Int,
+    viewHeight: Int,
+  ) {
+    if (dx == 0f && dy == 0f) return
+    pendingRelDx += dx
+    pendingRelDy += dy
+
+    val now = currentClockMs()
+    if (now - lastMouseMoveSentMs < 8L) return
+    lastMouseMoveSentMs = now
+
+    val sendDx = pendingRelDx
+    val sendDy = pendingRelDy
+    pendingRelDx = 0f
+    pendingRelDy = 0f
+
+    val library = touchMappingProvider()
+    val profile = library.activeProfile()
+    if (library.enabled && profile.cameraLook.enabled) {
+      val slot = touchEvaluator.processCameraDelta(profile, sendDx, sendDy)
+      if (slot != null) {
+        refreshHeldCount()
+        transportDelegate?.sendTouchSlots(
+          TouchSlotsBatchDto(
+            seq = tracker.nextSequence(),
+            slots = listOf(slot),
+            hideCursor = true,
+          ),
+        )
+        return
+      }
+    }
+
+    lastNormX = (lastNormX + sendDx / viewWidth.toFloat()).coerceIn(0f, 1f)
+    lastNormY = (lastNormY + sendDy / viewHeight.toFloat()).coerceIn(0f, 1f)
+    transportDelegate?.sendMouseMove(
+      MouseMoveInputDto(
+        seq = tracker.nextSequence(),
+        xNorm = lastNormX,
+        yNorm = lastNormY,
+        dx = sendDx,
+        dy = sendDy,
+        isRelative = true,
+        pointerCaptureActive = true,
+      ),
+    )
+  }
+
+  private fun throttledSendCursorMove(
+    xNorm: Float,
+    yNorm: Float,
+    dx: Float,
+    dy: Float,
+  ) {
+    val now = currentClockMs()
+    if (now - lastMouseMoveSentMs < 8L) return
+    lastMouseMoveSentMs = now
+    transportDelegate?.sendMouseMove(
+      MouseMoveInputDto(
+        seq = tracker.nextSequence(),
+        xNorm = xNorm,
+        yNorm = yNorm,
+        dx = dx,
+        dy = dy,
+        isRelative = false,
+        pointerCaptureActive = false,
+      ),
+    )
+  }
+
+  private fun dispatchMouseButton(button: Int, isDown: Boolean, xNorm: Float, yNorm: Float) {
+    if (button == 0 || button == MouseButtons.MIDDLE) return
+
+    val library = touchMappingProvider()
+    if (library.enabled) {
+      val mapped = touchEvaluator.processMouseButton(library.activeProfile(), button, isDown)
+      if (mapped.consumed) {
+        tracker.onMouseButtonChanged(button, isDown)
+        refreshHeldCount()
+        if (mapped.slots.isNotEmpty()) {
+          transportDelegate?.sendTouchSlots(
+            TouchSlotsBatchDto(
+              seq = tracker.nextSequence(),
+              slots = mapped.slots,
+              hideCursor = _pointerCaptureEnabled.value,
+            ),
+          )
+        }
+        return
+      }
+    }
+
+    sendRawMouseButton(button, isDown, xNorm, yNorm)
+  }
+
+  private fun sendRawMouseButton(button: Int, isDown: Boolean, xNorm: Float, yNorm: Float) {
     tracker.onMouseButtonChanged(button, isDown)
     refreshHeldCount()
     transportDelegate?.sendMouseButton(
@@ -298,31 +555,46 @@ class ClientInputManager(context: Context) {
     )
   }
 
-  private fun throttledSendMouseMove(
-    xNorm: Float,
-    yNorm: Float,
-    dx: Float,
-    dy: Float,
-    isRelative: Boolean,
-  ) {
-    val now = android.os.SystemClock.uptimeMillis()
-    if (now - lastMouseMoveSentMs < 8L) return // ~120 Hz max cadence
-    lastMouseMoveSentMs = now
-    transportDelegate?.sendMouseMove(
-      MouseMoveInputDto(
-        seq = tracker.nextSequence(),
-        xNorm = xNorm,
-        yNorm = yNorm,
-        dx = dx,
-        dy = dy,
-        isRelative = isRelative,
-      ),
-    )
+  private fun releaseMouseButtonsAndCamera(reason: String) {
+    val heldButtons = tracker.getPressedButtonsSnapshot()
+    val library = touchMappingProvider()
+    val touchUps = touchEvaluator.releaseMouseBindings(library.activeProfile())
+    if (touchUps.isNotEmpty()) {
+      transportDelegate?.sendTouchSlots(
+        TouchSlotsBatchDto(
+          seq = tracker.nextSequence(),
+          slots = touchUps,
+          hideCursor = false,
+        ),
+      )
+    }
+    heldButtons.forEach { btn ->
+      if (btn != MouseButtons.MIDDLE) {
+        sendRawMouseButton(btn, isDown = false, xNorm = lastNormX, yNorm = lastNormY)
+      }
+    }
+    lastButtonStateMask = 0
+    refreshHeldCount()
+    if (touchUps.isNotEmpty() || heldButtons.isNotEmpty()) {
+      _pointerCaptureNotice.value = reason
+    }
   }
 
   private fun refreshHeldCount() {
     _heldInputsCount.value =
       tracker.getPressedKeysSnapshot().size + tracker.getPressedButtonsSnapshot().size
+    _activeTouchSlotsCount.value = touchEvaluator.activeSlotCount()
+  }
+
+  private fun isMouseEvent(event: MotionEvent): Boolean {
+    return event.isFromSource(InputDevice.SOURCE_MOUSE) ||
+      isRelativeMouseEvent(event) ||
+      (event.pointerCount > 0 && event.getToolType(0) == MotionEvent.TOOL_TYPE_MOUSE)
+  }
+
+  private fun isRelativeMouseEvent(event: MotionEvent): Boolean {
+    return Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+      event.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE)
   }
 
   private fun mapAndroidButton(actionButton: Int): Int = when (actionButton) {
@@ -338,8 +610,8 @@ class ClientInputManager(context: Context) {
     val changed = newMask xor lastButtonStateMask
     val bit = if (pressed) (changed and newMask) else (changed and lastButtonStateMask)
     return when {
-      (bit and MotionEvent.BUTTON_SECONDARY) != 0 -> MouseButtons.RIGHT
       (bit and MotionEvent.BUTTON_TERTIARY) != 0 -> MouseButtons.MIDDLE
+      (bit and MotionEvent.BUTTON_SECONDARY) != 0 -> MouseButtons.RIGHT
       (bit and MotionEvent.BUTTON_BACK) != 0 -> MouseButtons.BACK
       (bit and MotionEvent.BUTTON_FORWARD) != 0 -> MouseButtons.FORWARD
       else -> MouseButtons.LEFT

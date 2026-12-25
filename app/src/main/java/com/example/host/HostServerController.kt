@@ -34,6 +34,8 @@ import com.example.core.network.SecureCommandEnvelope
 import com.example.core.network.StreamConfigDto
 import com.example.core.network.StreamStatusDto
 import com.example.core.network.StreamStopDto
+import com.example.core.network.TouchResetDto
+import com.example.core.network.TouchSlotsBatchDto
 import com.example.core.network.WireEnvelope
 import com.example.core.security.SessionCryptoManager
 import com.example.host.input.HostInputServiceBridge
@@ -93,6 +95,8 @@ class HostServerController(
   private val keyInputAdapter = moshi.adapter(KeyInputDto::class.java)
   private val inputSyncAdapter = moshi.adapter(InputStateSyncDto::class.java)
   private val inputResetAdapter = moshi.adapter(InputResetDto::class.java)
+  private val touchSlotsAdapter = moshi.adapter(TouchSlotsBatchDto::class.java)
+  private val touchResetAdapter = moshi.adapter(TouchResetDto::class.java)
   private val hostInputStatusAdapter = moshi.adapter(HostInputStatusDto::class.java)
 
   private val _state = MutableStateFlow(ServerSnapshot())
@@ -527,6 +531,19 @@ class HostServerController(
         if (reset != null) {
           HostInputServiceBridge.resetAll(reset.reason)
         }
+      }
+
+      GameStationProtocol.ACTION_TOUCH_SLOTS -> {
+        val batch = runCatching { touchSlotsAdapter.fromJson(command.bodyJson) }.getOrNull() ?: return
+        HostInputServiceBridge.onTouchSlotsBatch(auth.session.id, batch)
+      }
+
+      GameStationProtocol.ACTION_TOUCH_RESET -> {
+        val reset = runCatching { touchResetAdapter.fromJson(command.bodyJson) }.getOrNull()
+        HostInputServiceBridge.onTouchReset(
+          auth.session.id,
+          reset?.reason ?: "Сброс Touch Mapping",
+        )
       }
     }
   }

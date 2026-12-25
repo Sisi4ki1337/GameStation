@@ -34,6 +34,8 @@ import com.example.core.network.SecureCommandEnvelope
 import com.example.core.network.StreamConfigDto
 import com.example.core.network.StreamStatusDto
 import com.example.core.network.StreamStopDto
+import com.example.core.network.TouchResetDto
+import com.example.core.network.TouchSlotsBatchDto
 import com.example.core.network.WebSocketClientTransport
 import com.example.core.network.WireEnvelope
 import com.example.core.security.SessionCryptoManager
@@ -86,6 +88,8 @@ class ClientSessionController(
   private val keyInputAdapter = moshi.adapter(KeyInputDto::class.java)
   private val inputSyncAdapter = moshi.adapter(InputStateSyncDto::class.java)
   private val inputResetAdapter = moshi.adapter(InputResetDto::class.java)
+  private val touchSlotsAdapter = moshi.adapter(TouchSlotsBatchDto::class.java)
+  private val touchResetAdapter = moshi.adapter(TouchResetDto::class.java)
   private val hostInputStatusAdapter = moshi.adapter(HostInputStatusDto::class.java)
 
   private val _connectionState = MutableStateFlow<ClientConnectionState>(ClientConnectionState.Disconnected)
@@ -184,6 +188,20 @@ class ClientSessionController(
         sendEncryptedCommand(
           action = GameStationProtocol.ACTION_INPUT_RESET,
           bodyJson = inputResetAdapter.toJson(dto),
+        )
+      }
+
+      override fun sendTouchSlots(dto: TouchSlotsBatchDto) {
+        sendEncryptedCommand(
+          action = GameStationProtocol.ACTION_TOUCH_SLOTS,
+          bodyJson = touchSlotsAdapter.toJson(dto),
+        )
+      }
+
+      override fun sendTouchReset(dto: TouchResetDto) {
+        sendEncryptedCommand(
+          action = GameStationProtocol.ACTION_TOUCH_RESET,
+          bodyJson = touchResetAdapter.toJson(dto),
         )
       }
     }
