@@ -5,7 +5,10 @@ import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
+import java.net.InetAddress
+import java.net.Socket
 import java.util.concurrent.TimeUnit
+import javax.net.SocketFactory
 
 class WebSocketClientTransport {
 
@@ -16,7 +19,39 @@ class WebSocketClientTransport {
     fun onFailure(message: String)
   }
 
+  private class TcpNoDelaySocketFactory : SocketFactory() {
+    private val delegate = getDefault()
+
+    private fun tune(socket: Socket): Socket {
+      runCatching { socket.tcpNoDelay = true }
+      return socket
+    }
+
+    override fun createSocket(): Socket = tune(delegate.createSocket())
+
+    override fun createSocket(host: String?, port: Int): Socket =
+      tune(delegate.createSocket(host, port))
+
+    override fun createSocket(
+      host: String?,
+      port: Int,
+      localHost: InetAddress?,
+      localPort: Int,
+    ): Socket = tune(delegate.createSocket(host, port, localHost, localPort))
+
+    override fun createSocket(host: InetAddress?, port: Int): Socket =
+      tune(delegate.createSocket(host, port))
+
+    override fun createSocket(
+      address: InetAddress?,
+      port: Int,
+      localAddress: InetAddress?,
+      localPort: Int,
+    ): Socket = tune(delegate.createSocket(address, port, localAddress, localPort))
+  }
+
   private val client = OkHttpClient.Builder()
+    .socketFactory(TcpNoDelaySocketFactory())
     .connectTimeout(6, TimeUnit.SECONDS)
     .readTimeout(0, TimeUnit.MILLISECONDS)
     .pingInterval(12, TimeUnit.SECONDS)

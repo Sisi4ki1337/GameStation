@@ -3,9 +3,11 @@ package com.example.ui.host
 import android.Manifest
 import android.app.Activity
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.projection.MediaProjectionManager
 import android.os.Build
+import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
@@ -28,11 +30,14 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AccessibilityNew
 import androidx.compose.material.icons.filled.Cast
 import androidx.compose.material.icons.filled.Devices
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.RestartAlt
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -44,6 +49,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -54,6 +60,9 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.core.model.ConnectedClientInfo
@@ -70,6 +79,7 @@ import com.example.ui.common.LaunchFeedbackBanner
 import com.example.ui.common.ModuleReadinessSection
 import com.example.ui.streaming.StreamSettingsControls
 import com.example.ui.streaming.StreamTelemetryBadges
+import com.example.ui.theme.AmberWarn
 import com.example.ui.theme.CrimsonContainer
 import com.example.ui.theme.CrimsonError
 import com.example.ui.theme.ElectricCyan
@@ -91,6 +101,17 @@ fun HostDashboardScreen(
 ) {
   val uiState by viewModel.uiState.collectAsStateWithLifecycle()
   val context = LocalContext.current
+  val lifecycleOwner = LocalLifecycleOwner.current
+
+  DisposableEffect(lifecycleOwner) {
+    val observer = LifecycleEventObserver { _, event ->
+      if (event == Lifecycle.Event.ON_RESUME) {
+        viewModel.refreshAccessibilityStatus()
+      }
+    }
+    lifecycleOwner.lifecycle.addObserver(observer)
+    onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+  }
 
   val notificationLauncher = rememberLauncherForActivityResult(
     contract = ActivityResultContracts.RequestPermission(),
@@ -137,6 +158,14 @@ fun HostDashboardScreen(
     }
   }
 
+  val onOpenAccessibilitySettings = {
+    val intent = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
+      addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+    runCatching { context.startActivity(intent) }
+    Unit
+  }
+
   Column(
     modifier = modifier
       .fillMaxSize()
@@ -173,6 +202,15 @@ fun HostDashboardScreen(
                 onResolutionChange = viewModel::updateResolution,
                 onFpsChange = viewModel::updateFps,
                 onBitrateChange = viewModel::updateBitrate,
+                onLowLatencyChange = viewModel::updateLowLatencyMode,
+                onAdaptiveChange = viewModel::updateAdaptiveQuality,
+              )
+            }
+            item {
+              HostAccessibilityInputCard(
+                uiState = uiState,
+                onOpenSettings = onOpenAccessibilitySettings,
+                onResetInput = viewModel::resetRemoteInput,
               )
             }
             item {
@@ -231,6 +269,15 @@ fun HostDashboardScreen(
               onResolutionChange = viewModel::updateResolution,
               onFpsChange = viewModel::updateFps,
               onBitrateChange = viewModel::updateBitrate,
+              onLowLatencyChange = viewModel::updateLowLatencyMode,
+              onAdaptiveChange = viewModel::updateAdaptiveQuality,
+            )
+          }
+          item {
+            HostAccessibilityInputCard(
+              uiState = uiState,
+              onOpenSettings = onOpenAccessibilitySettings,
+              onResetInput = viewModel::resetRemoteInput,
             )
           }
           item {
@@ -271,12 +318,155 @@ fun HostDashboardScreen(
 }
 
 @Composable
+private fun HostAccessibilityInputCard(
+  uiState: HostUiState,
+  onOpenSettings: () -> Unit,
+  onResetInput: () -> Unit,
+) {
+  val status = uiState.accessibilityStatus
+  val activeColor = when {
+    status.isServiceConnected -> EmeraldPulse
+    status.isServiceEnabledInSettings -> AmberWarn
+    else -> HostCoral
+  }
+
+  Surface(
+    modifier = Modifier.fillMaxWidth(),
+    color = ObsidianSurface,
+    shape = MaterialTheme.shapes.large,
+    border = BorderStroke(
+      width = 1.dp,
+      color = if (status.isServiceConnected) EmeraldPulse.copy(alpha = 0.6f) else OutlineSubtle,
+    ),
+  ) {
+    Column(
+      modifier = Modifier.padding(16.dp),
+      verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+      ) {
+        Row(
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+          Icon(
+            imageVector = Icons.Default.AccessibilityNew,
+            contentDescription = null,
+            tint = activeColor,
+            modifier = Modifier.size(20.dp),
+          )
+          Text(
+            text = "Удалённый ввод (AccessibilityService)",
+            style = MaterialTheme.typography.titleMedium,
+            color = TextPrimary,
+          )
+        }
+        Surface(
+          color = if (status.isServiceConnected) EmeraldContainer else ObsidianSurfaceHigh,
+          shape = RoundedCornerShape(6.dp),
+        ) {
+          Text(
+            text = when {
+              status.isServiceConnected -> "Активен"
+              status.isServiceEnabledInSettings -> "Ожидание"
+              else -> "Выключен"
+            },
+            style = MaterialTheme.typography.labelSmall,
+            color = activeColor,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+          )
+        }
+      }
+
+      Text(
+        text = if (status.isServiceConnected) {
+          "Служба подключена. Обработано событий: ${status.eventsProcessed} • Зажато клавиш/кнопок: ${status.heldKeysCount + status.heldButtonsCount}. Последнее: ${status.lastEventSummary}"
+        } else {
+          "Как включить без root и ADB:\n1. Нажмите кнопку ниже «Открыть настройки Accessibility».\n2. Выберите «Скачанные приложения» / «Специальные возможности».\n3. Включите «GameStation Удалённый ввод» и подтвердите разрешение."
+        },
+        style = MaterialTheme.typography.bodyMedium,
+        color = if (status.isServiceConnected) TextPrimary else TextSecondary,
+      )
+
+      Text(
+        text = "Ограничения Android: без root клики/прокрутка/навигация работают системно (API 24+), ввод клавиш поддерживается через IME InputConnection на Android 13+ (API 33+) и в текстовых полях; часть сторонних игр с прямым NDK-вводом может игнорировать программные события.",
+        style = MaterialTheme.typography.labelSmall,
+        color = TextSecondary,
+      )
+
+      status.lastLimitationNotice?.let { notice ->
+        Surface(
+          color = ObsidianSurfaceHigh,
+          shape = MaterialTheme.shapes.small,
+          border = BorderStroke(1.dp, AmberWarn.copy(alpha = 0.5f)),
+          modifier = Modifier.fillMaxWidth(),
+        ) {
+          Text(
+            text = notice,
+            style = MaterialTheme.typography.labelSmall,
+            color = AmberWarn,
+            modifier = Modifier.padding(8.dp),
+          )
+        }
+      }
+
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+      ) {
+        Button(
+          onClick = onOpenSettings,
+          colors = ButtonDefaults.buttonColors(
+            containerColor = if (status.isServiceConnected) ObsidianSurfaceHigh else HostCoral,
+            contentColor = if (status.isServiceConnected) TextPrimary else Color(0xFF1A0703),
+          ),
+          contentPadding = PaddingValues(horizontal = 12.dp, vertical = 12.dp),
+          modifier = Modifier
+            .weight(1f)
+            .testTag("host_open_accessibility_settings"),
+        ) {
+          Icon(
+            imageVector = Icons.Default.Settings,
+            contentDescription = null,
+            modifier = Modifier.size(18.dp),
+          )
+          Spacer(modifier = Modifier.width(6.dp))
+          Text(
+            text = if (status.isServiceConnected) "Настройки Accessibility" else "Включить Accessibility",
+            style = MaterialTheme.typography.labelLarge,
+          )
+        }
+
+        OutlinedButton(
+          onClick = onResetInput,
+          border = BorderStroke(1.dp, OutlineSubtle),
+          contentPadding = PaddingValues(horizontal = 12.dp, vertical = 12.dp),
+          modifier = Modifier.testTag("host_reset_input_button"),
+        ) {
+          Icon(
+            imageVector = Icons.Default.RestartAlt,
+            contentDescription = "Сбросить клавиши",
+            tint = AmberWarn,
+            modifier = Modifier.size(18.dp),
+          )
+        }
+      }
+    }
+  }
+}
+
+@Composable
 private fun HostScreenBroadcastCard(
   uiState: HostUiState,
   onToggleScreenStream: () -> Unit,
   onResolutionChange: (StreamResolution) -> Unit,
   onFpsChange: (Int) -> Unit,
   onBitrateChange: (Int) -> Unit,
+  onLowLatencyChange: (Boolean) -> Unit,
+  onAdaptiveChange: (Boolean) -> Unit,
 ) {
   val streamState = uiState.streamingState
   val isStreaming = streamState is HostStreamingState.Streaming
@@ -349,7 +539,7 @@ private fun HostScreenBroadcastCard(
         }
         HostStreamingState.Idle -> {
           Text(
-            text = "Android запросит системное разрешение на захват экрана. После запуска видео H.264 передаётся подключённому CLIENT по WebRTC.",
+            text = "Android запросит системное разрешение на захват экрана. После запуска видео H.264 передаётся подключённому CLIENT по WebRTC (LAN UDP).",
             style = MaterialTheme.typography.bodyMedium,
             color = TextSecondary,
           )
@@ -361,6 +551,8 @@ private fun HostScreenBroadcastCard(
         onResolutionChange = onResolutionChange,
         onFpsChange = onFpsChange,
         onBitrateChange = onBitrateChange,
+        onLowLatencyChange = onLowLatencyChange,
+        onAdaptiveQualityChange = onAdaptiveChange,
         accentColor = HostCoral,
       )
 

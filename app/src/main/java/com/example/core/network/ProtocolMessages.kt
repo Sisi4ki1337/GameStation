@@ -21,7 +21,7 @@ object GameStationProtocol {
   const val ACTION_PING = "ping"
   const val ACTION_PONG = "pong"
 
-  // Stage 2: Encrypted WebRTC signaling & stream control actions
+  // Encrypted WebRTC signaling & stream control actions
   const val ACTION_STREAM_REQUEST = "stream_request"
   const val ACTION_STREAM_SETTINGS = "stream_settings"
   const val ACTION_STREAM_STOP = "stream_stop"
@@ -29,6 +29,15 @@ object GameStationProtocol {
   const val ACTION_RTC_OFFER = "rtc_offer"
   const val ACTION_RTC_ANSWER = "rtc_answer"
   const val ACTION_RTC_ICE = "rtc_ice"
+
+  // Encrypted remote mouse & keyboard input actions
+  const val ACTION_INPUT_MOUSE_MOVE = "input_mouse_move"
+  const val ACTION_INPUT_MOUSE_BUTTON = "input_mouse_button"
+  const val ACTION_INPUT_MOUSE_SCROLL = "input_mouse_scroll"
+  const val ACTION_INPUT_KEY = "input_key"
+  const val ACTION_INPUT_SYNC = "input_sync"
+  const val ACTION_INPUT_RESET = "input_reset"
+  const val ACTION_HOST_INPUT_STATUS = "host_input_status"
 
   val moshi: Moshi = Moshi.Builder()
     .addLast(KotlinJsonAdapterFactory())
@@ -131,6 +140,8 @@ data class StreamConfigDto(
   val resolution: String,
   val fps: Int,
   val bitrateKbps: Int,
+  val lowLatencyMode: Boolean = true,
+  val adaptiveQuality: Boolean = true,
 )
 
 @JsonClass(generateAdapter = true)
@@ -145,6 +156,10 @@ data class StreamStatusDto(
   val height: Int = 0,
   val fps: Int = 30,
   val bitrateKbps: Int = 6000,
+  val lowLatencyMode: Boolean = true,
+  val adaptiveQuality: Boolean = true,
+  val codecName: String = "",
+  val isHardwareCodec: Boolean? = null,
   val message: String = "",
 )
 
@@ -159,6 +174,65 @@ data class RtcIceDto(
   val sdpMid: String?,
   val sdpMLineIndex: Int,
   val candidate: String,
+)
+
+@JsonClass(generateAdapter = true)
+data class MouseMoveInputDto(
+  val seq: Long,
+  val xNorm: Float,
+  val yNorm: Float,
+  val dx: Float = 0f,
+  val dy: Float = 0f,
+  val isRelative: Boolean = false,
+)
+
+@JsonClass(generateAdapter = true)
+data class MouseButtonInputDto(
+  val seq: Long,
+  val button: Int,
+  val isDown: Boolean,
+  val xNorm: Float,
+  val yNorm: Float,
+)
+
+@JsonClass(generateAdapter = true)
+data class MouseScrollInputDto(
+  val seq: Long,
+  val scrollX: Float,
+  val scrollY: Float,
+  val xNorm: Float,
+  val yNorm: Float,
+)
+
+@JsonClass(generateAdapter = true)
+data class KeyInputDto(
+  val seq: Long,
+  val keyCode: Int,
+  val scanCode: Int = 0,
+  val unicodeChar: Int = 0,
+  val metaState: Int = 0,
+  val isDown: Boolean,
+  val isRepeat: Boolean = false,
+)
+
+@JsonClass(generateAdapter = true)
+data class InputStateSyncDto(
+  val seq: Long,
+  val pressedKeys: List<Int>,
+  val pressedButtons: List<Int>,
+)
+
+@JsonClass(generateAdapter = true)
+data class InputResetDto(
+  val reason: String,
+)
+
+@JsonClass(generateAdapter = true)
+data class HostInputStatusDto(
+  val serviceConnected: Boolean,
+  val serviceEnabled: Boolean,
+  val supportsImeKeyEvents: Boolean,
+  val message: String,
 )
 
 @JsonClass(generateAdapter = true)

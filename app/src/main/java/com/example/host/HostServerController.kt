@@ -3,6 +3,7 @@ package com.example.host
 import android.content.Context
 import com.example.core.discovery.LanDeviceDiscovery
 import com.example.core.model.ConnectedClientInfo
+import com.example.core.model.HostAccessibilityStatus
 import com.example.core.model.LaunchFeedback
 import com.example.core.model.StreamConfig
 import com.example.core.model.StreamResolution
@@ -15,9 +16,16 @@ import com.example.core.network.GameStationProtocol
 import com.example.core.network.GetAppsRequest
 import com.example.core.network.HelloChallenge
 import com.example.core.network.HostAppDto
+import com.example.core.network.HostInputStatusDto
+import com.example.core.network.InputResetDto
+import com.example.core.network.InputStateSyncDto
+import com.example.core.network.KeyInputDto
 import com.example.core.network.LaunchAppRequest
 import com.example.core.network.LaunchAppResponse
 import com.example.core.network.LocalWebSocketServer
+import com.example.core.network.MouseButtonInputDto
+import com.example.core.network.MouseMoveInputDto
+import com.example.core.network.MouseScrollInputDto
 import com.example.core.network.PingPayload
 import com.example.core.network.PongPayload
 import com.example.core.network.RtcIceDto
@@ -28,12 +36,15 @@ import com.example.core.network.StreamStatusDto
 import com.example.core.network.StreamStopDto
 import com.example.core.network.WireEnvelope
 import com.example.core.security.SessionCryptoManager
+import com.example.host.input.HostInputServiceBridge
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChangedBy
 import kotlinx.coroutines.launch
 import java.security.KeyPair
 import java.util.UUID
@@ -76,6 +87,13 @@ class HostServerController(
   private val streamStopAdapter = moshi.adapter(StreamStopDto::class.java)
   private val rtcSdpAdapter = moshi.adapter(RtcSdpDto::class.java)
   private val rtcIceAdapter = moshi.adapter(RtcIceDto::class.java)
+  private val mouseMoveAdapter = moshi.adapter(MouseMoveInputDto::class.java)
+  private val mouseButtonAdapter = moshi.adapter(MouseButtonInputDto::class.java)
+  private val mouseScrollAdapter = moshi.adapter(MouseScrollInputDto::class.java)
+  private val keyInputAdapter = moshi.adapter(KeyInputDto::class.java)
+  private val inputSyncAdapter = moshi.adapter(InputStateSyncDto::class.java)
+  private val inputResetAdapter = moshi.adapter(InputResetDto::class.java)
+  private val hostInputStatusAdapter = moshi.adapter(HostInputStatusDto::class.java)
 
   private val _state = MutableStateFlow(ServerSnapshot())
   val state: StateFlow<ServerSnapshot> = _state.asStateFlow()
@@ -94,10 +112,31 @@ class HostServerController(
 
   private val pendingHandshakes = ConcurrentHashMap<String, PendingHandshake>()
   private val authenticatedSessions = ConcurrentHashMap<String, AuthenticatedSession>()
+  private val sessionQueues = ConcurrentHashMap<String, Channel<Pair<LocalWebSocketServer.ClientSession, String>>>()
 
   private var wsServer: LocalWebSocketServer? = null
 
   init {
+    HostInputServiceBridge.refreshSystemStatus(context)
+
+    scope.launch {
+      HostInputServiceBridge.status
+        .distinctUntilChangedBy { Triple(it.isServiceConnected, it.isServiceEnabledInSettings, it.supportsImeKeyEventsApi33) }
+        .collect { inputStatus ->
+          val dto = buildHostInputStatusDto(inputStatus)
+          val json = hostInputStatusAdapter.toJson(dto)
+          authenticatedSessions.values.forEach { auth ->
+            scope.launch {
+              sendEncryptedResponse(
+                auth = auth,
+                action = GameStationProtocol.ACTION_HOST_INPUT_STATUS,
+                bodyJson = json,
+              )
+            }
+          }
+        }
+    }
+
     streamingManager.signalingDelegate = object : HostStreamingManager.SignalingDelegate {
       override fun sendOffer(sessionId: String, sdp: RtcSdpDto) {
         val auth = authenticatedSessions[sessionId] ?: return
@@ -153,11 +192,20 @@ class HostServerController(
 
   fun startServer() {
     if (_state.value.isRunning) return
+    HostInputServiceBridge.refreshSystemStatus(context)
     val profile = DeviceProfileProvider.getDeviceProfile(context)
     val serverId = _state.value.serverId
 
     val listener = object : LocalWebSocketServer.Listener {
       override fun onClientConnected(session: LocalWebSocketServer.ClientSession) {
+        val queue = Channel<Pair<LocalWebSocketServer.ClientSession, String>>(Channel.UNLIMITED)
+        sessionQueues[session.id] = queue
+        scope.launch {
+          for ((sess, msg) in queue) {
+            handleIncomingMessage(sess, msg)
+          }
+        }
+
         val keyPair = SessionCryptoManager.generateEcKeyPair()
         val salt = SessionCryptoManager.generateSaltBase64()
         val serverPub = SessionCryptoManager.encodePublicKey(keyPair.public)
@@ -187,15 +235,15 @@ class HostServerController(
       }
 
       override fun onTextMessage(session: LocalWebSocketServer.ClientSession, message: String) {
-        scope.launch {
-          handleIncomingMessage(session, message)
-        }
+        sessionQueues[session.id]?.trySend(session to message)
       }
 
       override fun onClientDisconnected(session: LocalWebSocketServer.ClientSession, reason: String) {
+        sessionQueues.remove(session.id)?.close()
         pendingHandshakes.remove(session.id)
         authenticatedSessions.remove(session.id)
         streamingManager.onClientDisconnected(session.id)
+        HostInputServiceBridge.onClientDisconnected(session.id)
         publishConnectedClients()
       }
 
@@ -230,10 +278,13 @@ class HostServerController(
   }
 
   fun stopServer() {
+    HostInputServiceBridge.resetAll("Сервер HOST остановлен")
     streamingManager.stopStreaming(notifyServiceStop = true)
     discovery.stopHostBroadcast()
     wsServer?.stop()
     wsServer = null
+    sessionQueues.values.forEach { it.close() }
+    sessionQueues.clear()
     pendingHandshakes.clear()
     authenticatedSessions.clear()
     _state.value = _state.value.copy(
@@ -312,11 +363,12 @@ class HostServerController(
           connectedAtMs = System.currentTimeMillis(),
           keyFingerprint = sessionKeys.fingerprint,
         )
-        authenticatedSessions[session.id] = AuthenticatedSession(
+        val auth = AuthenticatedSession(
           session = session,
           info = clientInfo,
           keys = sessionKeys,
         )
+        authenticatedSessions[session.id] = auth
         publishConnectedClients()
 
         val result = AuthResult(
@@ -332,6 +384,12 @@ class HostServerController(
               payload = authResAdapter.toJson(result),
             ),
           ),
+        )
+        HostInputServiceBridge.refreshSystemStatus(context)
+        sendEncryptedResponse(
+          auth = auth,
+          action = GameStationProtocol.ACTION_HOST_INPUT_STATUS,
+          bodyJson = hostInputStatusAdapter.toJson(buildHostInputStatusDto(HostInputServiceBridge.status.value)),
         )
         streamingManager.onClientAuthenticated(session.id)
       }
@@ -416,6 +474,7 @@ class HostServerController(
       GameStationProtocol.ACTION_STREAM_STOP -> {
         val stop = runCatching { streamStopAdapter.fromJson(command.bodyJson) }.getOrNull()
         streamingManager.onClientDisconnected(auth.session.id)
+        HostInputServiceBridge.onClientDisconnected(auth.session.id)
         if (stop != null) {
           sendEncryptedResponse(
             auth = auth,
@@ -436,7 +495,58 @@ class HostServerController(
         val ice = runCatching { rtcIceAdapter.fromJson(command.bodyJson) }.getOrNull() ?: return
         streamingManager.onIceCandidateReceived(auth.session.id, ice)
       }
+
+      GameStationProtocol.ACTION_INPUT_MOUSE_MOVE -> {
+        val dto = runCatching { mouseMoveAdapter.fromJson(command.bodyJson) }.getOrNull() ?: return
+        HostInputServiceBridge.onMouseMove(auth.session.id, dto)
+      }
+
+      GameStationProtocol.ACTION_INPUT_MOUSE_BUTTON -> {
+        val dto = runCatching { mouseButtonAdapter.fromJson(command.bodyJson) }.getOrNull() ?: return
+        HostInputServiceBridge.onMouseButton(auth.session.id, dto)
+      }
+
+      GameStationProtocol.ACTION_INPUT_MOUSE_SCROLL -> {
+        val dto = runCatching { mouseScrollAdapter.fromJson(command.bodyJson) }.getOrNull() ?: return
+        HostInputServiceBridge.onMouseScroll(auth.session.id, dto)
+      }
+
+      GameStationProtocol.ACTION_INPUT_KEY -> {
+        val dto = runCatching { keyInputAdapter.fromJson(command.bodyJson) }.getOrNull() ?: return
+        HostInputServiceBridge.onKeyInput(auth.session.id, dto)
+      }
+
+      GameStationProtocol.ACTION_INPUT_SYNC -> {
+        val dto = runCatching { inputSyncAdapter.fromJson(command.bodyJson) }.getOrNull() ?: return
+        HostInputServiceBridge.onInputSync(auth.session.id, dto)
+      }
+
+      GameStationProtocol.ACTION_INPUT_RESET -> {
+        val reset = runCatching { inputResetAdapter.fromJson(command.bodyJson) }.getOrNull()
+        HostInputServiceBridge.onClientDisconnected(auth.session.id)
+        if (reset != null) {
+          HostInputServiceBridge.resetAll(reset.reason)
+        }
+      }
     }
+  }
+
+  private fun buildHostInputStatusDto(status: HostAccessibilityStatus): HostInputStatusDto {
+    val msg = when {
+      status.isServiceConnected -> if (status.supportsImeKeyEventsApi33) {
+        "Accessibility активен (мышь + жесты + IME клавиши)"
+      } else {
+        "Accessibility активен (мышь + жесты; клавиши ограничены API < 33)"
+      }
+      status.isServiceEnabledInSettings -> "Служба включена на HOST, ожидание запуска…"
+      else -> "На HOST не включена служба Accessibility — включите в Специальных возможностях"
+    }
+    return HostInputStatusDto(
+      serviceConnected = status.isServiceConnected,
+      serviceEnabled = status.isServiceEnabledInSettings,
+      supportsImeKeyEvents = status.supportsImeKeyEventsApi33,
+      message = msg,
+    )
   }
 
   private fun parseStreamConfig(dto: StreamConfigDto): StreamConfig {
@@ -447,7 +557,13 @@ class HostServerController(
     }
     val fps = if (dto.fps >= 50) 60 else 30
     val bitrate = dto.bitrateKbps.coerceIn(1500, 16000)
-    return StreamConfig(resolution = res, fps = fps, bitrateKbps = bitrate)
+    return StreamConfig(
+      resolution = res,
+      fps = fps,
+      bitrateKbps = bitrate,
+      lowLatencyMode = dto.lowLatencyMode,
+      adaptiveQuality = dto.adaptiveQuality,
+    )
   }
 
   private suspend fun sendEncryptedResponse(

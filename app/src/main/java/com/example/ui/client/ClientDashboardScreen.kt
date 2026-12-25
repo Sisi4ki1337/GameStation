@@ -1,11 +1,16 @@
 package com.example.ui.client
 
+import android.os.Build
+import android.view.KeyEvent
+import android.view.MotionEvent
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -25,11 +30,14 @@ import androidx.compose.material.icons.filled.Apps
 import androidx.compose.material.icons.filled.CastConnected
 import androidx.compose.material.icons.filled.Fullscreen
 import androidx.compose.material.icons.filled.History
+import androidx.compose.material.icons.filled.Keyboard
 import androidx.compose.material.icons.filled.LinkOff
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.Mouse
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Radar
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.RestartAlt
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Tv
 import androidx.compose.material3.Button
@@ -114,12 +122,25 @@ fun ClientDashboardScreen(
     }
   }
 
-  if (uiState.isFullscreen && uiState.connectionState is ClientConnectionState.Connected) {
+  val connState = uiState.connectionState
+  val wsRtt = (connState as? ClientConnectionState.Connected)?.latencyMs
+
+  if (uiState.isFullscreen && connState is ClientConnectionState.Connected) {
     FullscreenStreamOverlay(
       videoTrack = uiState.remoteVideoTrack,
       eglContext = viewModel.eglContext,
       stats = uiState.streamStats,
       statusText = streamStatusTitle(uiState.streamingState),
+      fallbackWsRttMs = wsRtt,
+      inputDeviceStatus = uiState.inputDeviceStatus,
+      remoteHostInputStatus = uiState.remoteHostInputStatus,
+      inputForwardingEnabled = uiState.inputForwardingEnabled,
+      pointerCaptureEnabled = uiState.pointerCaptureEnabled,
+      onToggleInputForwarding = viewModel::setInputForwardingEnabled,
+      onTogglePointerCapture = viewModel::setPointerCaptureEnabled,
+      onResetInputState = viewModel::resetInputState,
+      onMotionEvent = viewModel.inputManager::handleMotionEvent,
+      onKeyEvent = viewModel.inputManager::handleKeyEvent,
       onExitFullscreen = { viewModel.setFullscreen(false) },
       onStopStream = viewModel::stopStream,
     )
@@ -142,7 +163,6 @@ fun ClientDashboardScreen(
         .padding(horizontal = 16.dp),
     ) {
       val isWide = maxWidth >= 760.dp
-      val connState = uiState.connectionState
 
       if (connState is ClientConnectionState.Connected) {
         ConnectedClientWorkspace(
@@ -158,6 +178,13 @@ fun ClientDashboardScreen(
           onResolutionChange = viewModel::updateResolution,
           onFpsChange = viewModel::updateFps,
           onBitrateChange = viewModel::updateBitrate,
+          onLowLatencyChange = viewModel::updateLowLatencyMode,
+          onAdaptiveChange = viewModel::updateAdaptiveQuality,
+          onToggleInputForwarding = viewModel::setInputForwardingEnabled,
+          onTogglePointerCapture = viewModel::setPointerCaptureEnabled,
+          onResetInputState = viewModel::resetInputState,
+          onMotionEvent = viewModel.inputManager::handleMotionEvent,
+          onKeyEvent = viewModel.inputManager::handleKeyEvent,
           onRefreshApps = viewModel::refreshHostApps,
           onSearchChange = viewModel::setSearchQuery,
           onFilterSelect = viewModel::setCategoryFilter,
@@ -665,6 +692,13 @@ private fun ConnectedClientWorkspace(
   onResolutionChange: (StreamResolution) -> Unit,
   onFpsChange: (Int) -> Unit,
   onBitrateChange: (Int) -> Unit,
+  onLowLatencyChange: (Boolean) -> Unit,
+  onAdaptiveChange: (Boolean) -> Unit,
+  onToggleInputForwarding: (Boolean) -> Unit,
+  onTogglePointerCapture: (Boolean) -> Unit,
+  onResetInputState: () -> Unit,
+  onMotionEvent: (MotionEvent, Int, Int) -> Boolean,
+  onKeyEvent: (KeyEvent) -> Boolean,
   onRefreshApps: () -> Unit,
   onSearchChange: (String) -> Unit,
   onFilterSelect: (com.example.host.AppCategoryFilter) -> Unit,
@@ -686,6 +720,7 @@ private fun ConnectedClientWorkspace(
         item {
           ClientVideoStreamCard(
             uiState = uiState,
+            connectedState = connectedState,
             eglContext = eglContext,
             onRequestStartStream = onRequestStartStream,
             onStopStream = onStopStream,
@@ -693,6 +728,18 @@ private fun ConnectedClientWorkspace(
             onResolutionChange = onResolutionChange,
             onFpsChange = onFpsChange,
             onBitrateChange = onBitrateChange,
+            onLowLatencyChange = onLowLatencyChange,
+            onAdaptiveChange = onAdaptiveChange,
+            onMotionEvent = onMotionEvent,
+            onKeyEvent = onKeyEvent,
+          )
+        }
+        item {
+          ClientInputStatusCard(
+            uiState = uiState,
+            onToggleInputForwarding = onToggleInputForwarding,
+            onTogglePointerCapture = onTogglePointerCapture,
+            onResetInputState = onResetInputState,
           )
         }
         item { ModuleReadinessSection(uiState.modules) }
@@ -806,6 +853,7 @@ private fun ConnectedClientWorkspace(
         item {
           ClientVideoStreamCard(
             uiState = uiState,
+            connectedState = connectedState,
             eglContext = eglContext,
             onRequestStartStream = onRequestStartStream,
             onStopStream = onStopStream,
@@ -813,6 +861,18 @@ private fun ConnectedClientWorkspace(
             onResolutionChange = onResolutionChange,
             onFpsChange = onFpsChange,
             onBitrateChange = onBitrateChange,
+            onLowLatencyChange = onLowLatencyChange,
+            onAdaptiveChange = onAdaptiveChange,
+            onMotionEvent = onMotionEvent,
+            onKeyEvent = onKeyEvent,
+          )
+        }
+        item {
+          ClientInputStatusCard(
+            uiState = uiState,
+            onToggleInputForwarding = onToggleInputForwarding,
+            onTogglePointerCapture = onTogglePointerCapture,
+            onResetInputState = onResetInputState,
           )
         }
         item { ModuleReadinessSection(uiState.modules) }
@@ -851,9 +911,174 @@ private fun ConnectedClientWorkspace(
   }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ClientInputStatusCard(
+  uiState: ClientUiState,
+  onToggleInputForwarding: (Boolean) -> Unit,
+  onTogglePointerCapture: (Boolean) -> Unit,
+  onResetInputState: () -> Unit,
+) {
+  val dev = uiState.inputDeviceStatus
+  val hostStatus = uiState.remoteHostInputStatus
+
+  Surface(
+    modifier = Modifier.fillMaxWidth(),
+    color = ObsidianSurface,
+    shape = MaterialTheme.shapes.large,
+    border = BorderStroke(
+      width = 1.dp,
+      color = if (hostStatus.serviceConnected) EmeraldPulse.copy(alpha = 0.55f) else OutlineSubtle,
+    ),
+  ) {
+    Column(
+      modifier = Modifier.padding(14.dp),
+      verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+      Text(
+        text = "Управление (Мышь и клавиатура)",
+        style = MaterialTheme.typography.titleMedium,
+        color = TextPrimary,
+      )
+
+      FlowRow(
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+      ) {
+        Surface(
+          color = if (dev.hasMouse) EmeraldContainer else ObsidianSurfaceHigh,
+          shape = RoundedCornerShape(6.dp),
+          border = BorderStroke(1.dp, OutlineSubtle),
+        ) {
+          Row(
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+          ) {
+            Icon(
+              imageVector = Icons.Default.Mouse,
+              contentDescription = null,
+              tint = if (dev.hasMouse) EmeraldPulse else TextSecondary,
+              modifier = Modifier.size(14.dp),
+            )
+            Text(
+              text = if (dev.hasMouse) {
+                "Мышь: ${dev.mouseNames.firstOrNull()?.take(18) ?: "подключена"}"
+              } else {
+                "Мышь: не обнаружена"
+              },
+              style = MaterialTheme.typography.labelSmall,
+              color = if (dev.hasMouse) EmeraldPulse else TextSecondary,
+            )
+          }
+        }
+
+        Surface(
+          color = if (dev.hasKeyboard) EmeraldContainer else ObsidianSurfaceHigh,
+          shape = RoundedCornerShape(6.dp),
+          border = BorderStroke(1.dp, OutlineSubtle),
+        ) {
+          Row(
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+          ) {
+            Icon(
+              imageVector = Icons.Default.Keyboard,
+              contentDescription = null,
+              tint = if (dev.hasKeyboard) EmeraldPulse else TextSecondary,
+              modifier = Modifier.size(14.dp),
+            )
+            Text(
+              text = when {
+                dev.hasKeyboard -> "Клавиатура: ${dev.keyboardNames.firstOrNull()?.take(18) ?: "подключена"}"
+                dev.hasTvRemoteDpad -> "Клавиатура: TV-пульт"
+                else -> "Клавиатура: не обнаружена"
+              },
+              style = MaterialTheme.typography.labelSmall,
+              color = if (dev.hasKeyboard) EmeraldPulse else TextSecondary,
+            )
+          }
+        }
+      }
+
+      Surface(
+        color = if (hostStatus.serviceConnected) EmeraldContainer else ObsidianSurfaceHigh,
+        shape = MaterialTheme.shapes.small,
+        modifier = Modifier.fillMaxWidth(),
+      ) {
+        Text(
+          text = "HOST AccessibilityService: ${hostStatus.message}",
+          style = MaterialTheme.typography.labelMedium,
+          color = if (hostStatus.serviceConnected) EmeraldPulse else AmberWarn,
+          modifier = Modifier.padding(10.dp),
+        )
+      }
+
+      FlowRow(
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+      ) {
+        FilterChip(
+          selected = uiState.inputForwardingEnabled,
+          onClick = { onToggleInputForwarding(!uiState.inputForwardingEnabled) },
+          label = {
+            Text(
+              text = if (uiState.inputForwardingEnabled) "Передача ввода: ВКЛ" else "Передача ввода: ВЫКЛ",
+              style = MaterialTheme.typography.labelMedium,
+            )
+          },
+          colors = FilterChipDefaults.filterChipColors(
+            selectedContainerColor = ElectricCyanContainer,
+            selectedLabelColor = ElectricCyan,
+            containerColor = ObsidianSurfaceHigh,
+            labelColor = TextSecondary,
+          ),
+          modifier = Modifier.testTag("client_toggle_input"),
+        )
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+          FilterChip(
+            selected = uiState.pointerCaptureEnabled,
+            onClick = { onTogglePointerCapture(!uiState.pointerCaptureEnabled) },
+            label = { Text("Захват курсора", style = MaterialTheme.typography.labelMedium) },
+            colors = FilterChipDefaults.filterChipColors(
+              selectedContainerColor = ElectricCyanContainer,
+              selectedLabelColor = ElectricCyan,
+              containerColor = ObsidianSurfaceHigh,
+              labelColor = TextSecondary,
+            ),
+            modifier = Modifier.testTag("client_toggle_pointer_capture"),
+          )
+        }
+
+        OutlinedButton(
+          onClick = onResetInputState,
+          border = BorderStroke(1.dp, OutlineSubtle),
+          modifier = Modifier.testTag("client_reset_input_button"),
+        ) {
+          Icon(
+            imageVector = Icons.Default.RestartAlt,
+            contentDescription = null,
+            tint = AmberWarn,
+            modifier = Modifier.size(16.dp),
+          )
+          Spacer(modifier = Modifier.width(6.dp))
+          Text(
+            text = "Сброс клавиш (${uiState.heldInputsCount})",
+            style = MaterialTheme.typography.labelMedium,
+            color = TextPrimary,
+          )
+        }
+      }
+    }
+  }
+}
+
 @Composable
 private fun ClientVideoStreamCard(
   uiState: ClientUiState,
+  connectedState: ClientConnectionState.Connected,
   eglContext: EglBase.Context,
   onRequestStartStream: () -> Unit,
   onStopStream: () -> Unit,
@@ -861,6 +1086,10 @@ private fun ClientVideoStreamCard(
   onResolutionChange: (StreamResolution) -> Unit,
   onFpsChange: (Int) -> Unit,
   onBitrateChange: (Int) -> Unit,
+  onLowLatencyChange: (Boolean) -> Unit,
+  onAdaptiveChange: (Boolean) -> Unit,
+  onMotionEvent: (MotionEvent, Int, Int) -> Boolean,
+  onKeyEvent: (KeyEvent) -> Boolean,
 ) {
   val videoTrack = uiState.remoteVideoTrack
   val streamState = uiState.streamingState
@@ -914,6 +1143,10 @@ private fun ClientVideoStreamCard(
           WebRtcVideoSurface(
             videoTrack = videoTrack,
             eglContext = eglContext,
+            enableInputCapture = uiState.inputForwardingEnabled,
+            pointerCaptureEnabled = false,
+            onMotionEvent = onMotionEvent,
+            onKeyEvent = onKeyEvent,
             modifier = Modifier.fillMaxSize(),
           )
         } else {
@@ -947,6 +1180,7 @@ private fun ClientVideoStreamCard(
         stats = uiState.streamStats,
         statusText = streamStatusTitle(streamState),
         isActive = videoTrack != null,
+        fallbackWsRttMs = connectedState.latencyMs,
       )
 
       StreamSettingsControls(
@@ -954,6 +1188,8 @@ private fun ClientVideoStreamCard(
         onResolutionChange = onResolutionChange,
         onFpsChange = onFpsChange,
         onBitrateChange = onBitrateChange,
+        onLowLatencyChange = onLowLatencyChange,
+        onAdaptiveQualityChange = onAdaptiveChange,
         accentColor = ElectricCyan,
       )
 

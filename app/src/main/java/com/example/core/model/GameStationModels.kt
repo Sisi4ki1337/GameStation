@@ -24,6 +24,8 @@ data class StreamConfig(
   val resolution: StreamResolution = StreamResolution.HD_720P,
   val fps: Int = 30,
   val bitrateKbps: Int = 6000,
+  val lowLatencyMode: Boolean = true,
+  val adaptiveQuality: Boolean = true,
 )
 
 data class StreamStats(
@@ -32,8 +34,18 @@ data class StreamStats(
   val width: Int = 0,
   val height: Int = 0,
   val codecName: String = "",
+  val isHardwareCodec: Boolean? = null,
+  val codecDetail: String = "",
   val iceState: String = "IDLE",
   val packetsLost: Long = 0L,
+  val packetLossPercent: Double = 0.0,
+  val rttMs: Long? = null,
+  val jitterMs: Double? = null,
+  val processingTimeMs: Double? = null,
+  val jitterBufferDelayMs: Double? = null,
+  val framesDropped: Long = 0L,
+  val qualityLimitationReason: String = "",
+  val adaptiveNote: String = "",
 )
 
 sealed interface HostStreamingState {
@@ -45,6 +57,9 @@ sealed interface HostStreamingState {
     val fps: Int,
     val bitrateKbps: Int,
     val activePeerCount: Int,
+    val lowLatencyMode: Boolean = true,
+    val adaptiveQuality: Boolean = true,
+    val adaptationSummary: String = "",
   ) : HostStreamingState
   data class Error(val message: String) : HostStreamingState
 }
@@ -135,4 +150,45 @@ data class LaunchFeedback(
   val success: Boolean,
   val message: String,
   val timestampMs: Long,
+)
+
+data class InputDeviceStatus(
+  val hasMouse: Boolean = false,
+  val hasKeyboard: Boolean = false,
+  val hasTvRemoteDpad: Boolean = false,
+  val mouseNames: List<String> = emptyList(),
+  val keyboardNames: List<String> = emptyList(),
+)
+
+data class HostAccessibilityStatus(
+  val isServiceEnabledInSettings: Boolean = false,
+  val isServiceConnected: Boolean = false,
+  val supportsDragContinueApi26: Boolean = false,
+  val supportsImeKeyEventsApi33: Boolean = false,
+  val cursorXNorm: Float = 0.5f,
+  val cursorYNorm: Float = 0.5f,
+  val heldKeysCount: Int = 0,
+  val heldButtonsCount: Int = 0,
+  val eventsProcessed: Long = 0L,
+  val lastEventSummary: String = "Ожидание команд ввода",
+  val lastLimitationNotice: String? = null,
+)
+
+data class RemoteHostInputStatus(
+  val serviceConnected: Boolean = false,
+  val serviceEnabled: Boolean = false,
+  val supportsImeKeyEvents: Boolean = false,
+  val message: String = "Статус ввода HOST не получен",
+)
+
+data class AndroidCompatibilityReport(
+  val sdkInt: Int,
+  val androidVersion: String,
+  val primaryAbi: String,
+  val isSupportedRange: Boolean,
+  val supportsMediaProjection: Boolean,
+  val supportsGestureDispatch: Boolean,
+  val supportsDragContinuation: Boolean,
+  val supportsAccessibilityIme: Boolean,
+  val summary: String,
 )

@@ -5,8 +5,11 @@ import android.content.Intent
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.AppContainer
+import com.example.core.input.AndroidCompatibilityChecker
+import com.example.core.model.AndroidCompatibilityReport
 import com.example.core.model.ConnectedClientInfo
 import com.example.core.model.DeviceProfile
+import com.example.core.model.HostAccessibilityStatus
 import com.example.core.model.HostAppInfo
 import com.example.core.model.HostStreamingState
 import com.example.core.model.LaunchFeedback
@@ -15,6 +18,7 @@ import com.example.core.model.StreamConfig
 import com.example.core.model.StreamResolution
 import com.example.core.model.StreamStats
 import com.example.core.network.DeviceProfileProvider
+import com.example.host.input.HostInputServiceBridge
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -45,6 +49,8 @@ data class HostUiState(
   val streamConfig: StreamConfig = StreamConfig(),
   val streamingState: HostStreamingState = HostStreamingState.Idle,
   val streamStats: StreamStats = StreamStats(),
+  val accessibilityStatus: HostAccessibilityStatus = HostAccessibilityStatus(),
+  val compatibilityReport: AndroidCompatibilityReport = AndroidCompatibilityChecker.inspect(),
   val modules: List<ModuleReadiness> = emptyList(),
 )
 
@@ -61,8 +67,7 @@ class HostViewModel(application: Application) : AndroidViewModel(application) {
   private val isLoadingApps = MutableStateFlow(true)
   private val localLaunchFeedback = MutableStateFlow<LaunchFeedback?>(null)
   private val deviceProfile = MutableStateFlow(DeviceProfileProvider.getDeviceProfile(application))
-
-  private val inputModule: ModuleReadiness = container.inputInspector.inspectReadiness()
+  private val compatReport = AndroidCompatibilityChecker.inspect()
 
   val uiState: StateFlow<HostUiState> = combine(
     controller.state,
@@ -75,6 +80,7 @@ class HostViewModel(application: Application) : AndroidViewModel(application) {
     streamingManager.config,
     streamingManager.streamingState,
     streamingManager.stats,
+    HostInputServiceBridge.status,
   ) { values ->
     val server = values[0] as HostServerController.ServerSnapshot
     @Suppress("UNCHECKED_CAST")
@@ -87,6 +93,7 @@ class HostViewModel(application: Application) : AndroidViewModel(application) {
     val streamCfg = values[7] as StreamConfig
     val streamState = values[8] as HostStreamingState
     val stats = values[9] as StreamStats
+    val a11yStatus = values[10] as HostAccessibilityStatus
 
     val filtered = apps.filter { app ->
       val matchesFilter = when (filter) {
@@ -111,7 +118,9 @@ class HostViewModel(application: Application) : AndroidViewModel(application) {
         is HostStreamingState.Error -> "Ошибка захвата"
         HostStreamingState.Idle -> null
       },
+      liveStats = stats,
     )
+    val inputModule = container.inputInspector.inspectReadiness(hostStatus = a11yStatus)
 
     val modules = listOf(
       ModuleReadiness(
@@ -153,16 +162,30 @@ class HostViewModel(application: Application) : AndroidViewModel(application) {
       streamConfig = streamCfg,
       streamingState = streamState,
       streamStats = stats,
+      accessibilityStatus = a11yStatus,
+      compatibilityReport = compatReport,
       modules = modules,
     )
   }.stateIn(
     scope = viewModelScope,
     started = SharingStarted.WhileSubscribed(5000L),
-    initialValue = HostUiState(deviceProfile = deviceProfile.value),
+    initialValue = HostUiState(
+      deviceProfile = deviceProfile.value,
+      compatibilityReport = compatReport,
+    ),
   )
 
   init {
+    HostInputServiceBridge.refreshSystemStatus(application)
     refreshApps(force = false)
+  }
+
+  fun refreshAccessibilityStatus() {
+    HostInputServiceBridge.refreshSystemStatus(getApplication())
+  }
+
+  fun resetRemoteInput() {
+    HostInputServiceBridge.resetAll("Ручной сброс клавиш на HOST")
   }
 
   fun toggleServer() {
@@ -203,6 +226,14 @@ class HostViewModel(application: Application) : AndroidViewModel(application) {
 
   fun updateBitrate(bitrateKbps: Int) {
     streamingManager.updateConfig(streamingManager.config.value.copy(bitrateKbps = bitrateKbps))
+  }
+
+  fun updateLowLatencyMode(enabled: Boolean) {
+    streamingManager.updateConfig(streamingManager.config.value.copy(lowLatencyMode = enabled))
+  }
+
+  fun updateAdaptiveQuality(enabled: Boolean) {
+    streamingManager.updateConfig(streamingManager.config.value.copy(adaptiveQuality = enabled))
   }
 
   fun regeneratePin() {

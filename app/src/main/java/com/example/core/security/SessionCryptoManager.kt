@@ -31,6 +31,9 @@ object SessionCryptoManager {
   private const val HMAC_ALG = "HmacSHA256"
 
   private val secureRandom = SecureRandom()
+  private val cipherThreadLocal = ThreadLocal.withInitial {
+    Cipher.getInstance(AES_TRANSFORMATION)
+  }
 
   data class SessionKeys(
     val aesKey: SecretKey,
@@ -124,7 +127,7 @@ object SessionCryptoManager {
   fun encrypt(aesKey: SecretKey, plaintext: String): EncryptedPayload {
     val iv = ByteArray(GCM_IV_BYTES)
     secureRandom.nextBytes(iv)
-    val cipher = Cipher.getInstance(AES_TRANSFORMATION)
+    val cipher = cipherThreadLocal.get() ?: Cipher.getInstance(AES_TRANSFORMATION)
     cipher.init(Cipher.ENCRYPT_MODE, aesKey, GCMParameterSpec(GCM_TAG_BITS, iv))
     val encrypted = cipher.doFinal(plaintext.toByteArray(StandardCharsets.UTF_8))
     return EncryptedPayload(
@@ -136,7 +139,7 @@ object SessionCryptoManager {
   fun decrypt(aesKey: SecretKey, ivBase64: String, ciphertextBase64: String): String {
     val iv = decodeBase64(ivBase64)
     val ciphertext = decodeBase64(ciphertextBase64)
-    val cipher = Cipher.getInstance(AES_TRANSFORMATION)
+    val cipher = cipherThreadLocal.get() ?: Cipher.getInstance(AES_TRANSFORMATION)
     cipher.init(Cipher.DECRYPT_MODE, aesKey, GCMParameterSpec(GCM_TAG_BITS, iv))
     val plaintext = cipher.doFinal(ciphertext)
     return String(plaintext, StandardCharsets.UTF_8)

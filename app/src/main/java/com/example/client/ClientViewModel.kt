@@ -4,14 +4,19 @@ import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.AppContainer
+import com.example.client.input.ClientInputManager
+import com.example.core.input.AndroidCompatibilityChecker
+import com.example.core.model.AndroidCompatibilityReport
 import com.example.core.model.ClientConnectionState
 import com.example.core.model.ClientStreamingState
 import com.example.core.model.DeviceProfile
 import com.example.core.model.DiscoveredHost
 import com.example.core.model.DiscoverySource
 import com.example.core.model.HostAppInfo
+import com.example.core.model.InputDeviceStatus
 import com.example.core.model.LaunchFeedback
 import com.example.core.model.ModuleReadiness
+import com.example.core.model.RemoteHostInputStatus
 import com.example.core.model.StreamConfig
 import com.example.core.model.StreamResolution
 import com.example.core.model.StreamStats
@@ -50,6 +55,12 @@ data class ClientUiState(
   val streamStats: StreamStats = StreamStats(),
   val remoteVideoTrack: VideoTrack? = null,
   val isFullscreen: Boolean = false,
+  val inputDeviceStatus: InputDeviceStatus = InputDeviceStatus(),
+  val remoteHostInputStatus: RemoteHostInputStatus = RemoteHostInputStatus(),
+  val inputForwardingEnabled: Boolean = true,
+  val pointerCaptureEnabled: Boolean = false,
+  val heldInputsCount: Int = 0,
+  val compatibilityReport: AndroidCompatibilityReport = AndroidCompatibilityChecker.inspect(),
   val modules: List<ModuleReadiness> = emptyList(),
 )
 
@@ -60,6 +71,7 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
   private val controller = container.clientController
   private val streamingManager = container.clientStreamingManager
   private val recentHostsStore = container.recentHostsStore
+  val inputManager: ClientInputManager = container.clientInputManager
 
   val eglContext: EglBase.Context
     get() = streamingManager.eglContext
@@ -70,8 +82,25 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
   private val activeTab = MutableStateFlow(ClientWorkspaceTab.STREAM)
   private val streamConfig = MutableStateFlow(StreamConfig())
   private val isFullscreen = MutableStateFlow(false)
+  private val compatReport = AndroidCompatibilityChecker.inspect()
 
-  private val inputModule: ModuleReadiness = container.inputInspector.inspectReadiness()
+  private val inputFlow = combine(
+    inputManager.deviceStatus,
+    inputManager.remoteHostStatus,
+    inputManager.inputForwardingEnabled,
+    inputManager.pointerCaptureEnabled,
+    inputManager.heldInputsCount,
+  ) { devStatus, hostStatus, forwarding, pointerCapture, heldCount ->
+    InputUiBundle(devStatus, hostStatus, forwarding, pointerCapture, heldCount)
+  }
+
+  private data class InputUiBundle(
+    val deviceStatus: InputDeviceStatus,
+    val remoteHostStatus: RemoteHostInputStatus,
+    val forwardingEnabled: Boolean,
+    val pointerCaptureEnabled: Boolean,
+    val heldCount: Int,
+  )
 
   val uiState: StateFlow<ClientUiState> = combine(
     discovery.discoveredHosts,
@@ -90,6 +119,7 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
     streamingManager.stats,
     streamingManager.remoteVideoTrack,
     isFullscreen,
+    inputFlow,
   ) { values ->
     @Suppress("UNCHECKED_CAST")
     val hosts = values[0] as List<DiscoveredHost>
@@ -110,6 +140,7 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
     val stats = values[13] as StreamStats
     val videoTrack = values[14] as VideoTrack?
     val fullscreen = values[15] as Boolean
+    val inputUi = values[16] as InputUiBundle
 
     val filtered = apps.filter { app ->
       val matchesFilter = when (filter) {
@@ -137,6 +168,11 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
         is ClientStreamingState.Error -> "Ошибка WebRTC"
         ClientStreamingState.Idle -> null
       },
+      liveStats = stats,
+    )
+    val inputModule = container.inputInspector.inspectReadiness(
+      clientDevices = inputUi.deviceStatus,
+      isClientConnected = isConnected,
     )
 
     val modules = listOf(
@@ -148,7 +184,7 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
           is ClientConnectionState.Reconnecting -> "Переподключение ${connState.attempt}/${connState.maxAttempts}"
           else -> "Не подключено"
         },
-        detail = "Командный канал WebSocket с аутентификацией по PIN и автопереподключением.",
+        detail = "Командный канал WebSocket (TCP_NODELAY) с проверкой PIN и автопереподключением.",
         isActive = isConnected,
         isSupportedOnDevice = true,
       ),
@@ -182,21 +218,36 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
       streamStats = stats,
       remoteVideoTrack = videoTrack,
       isFullscreen = fullscreen && isConnected,
+      inputDeviceStatus = inputUi.deviceStatus,
+      remoteHostInputStatus = inputUi.remoteHostStatus,
+      inputForwardingEnabled = inputUi.forwardingEnabled,
+      pointerCaptureEnabled = inputUi.pointerCaptureEnabled,
+      heldInputsCount = inputUi.heldCount,
+      compatibilityReport = compatReport,
       modules = modules,
     )
   }.stateIn(
     scope = viewModelScope,
     started = SharingStarted.WhileSubscribed(5000L),
-    initialValue = ClientUiState(deviceProfile = deviceProfile.value),
+    initialValue = ClientUiState(
+      deviceProfile = deviceProfile.value,
+      compatibilityReport = compatReport,
+    ),
   )
+
+  init {
+    inputManager.startDeviceMonitoring()
+  }
 
   fun startDiscovery() {
     deviceProfile.value = DeviceProfileProvider.getDeviceProfile(getApplication())
     discovery.startDiscovery()
+    inputManager.refreshDevices()
   }
 
   fun refreshDiscovery() {
     deviceProfile.value = DeviceProfileProvider.getDeviceProfile(getApplication())
+    inputManager.refreshDevices()
     if (!discovery.isScanning.value) {
       discovery.startDiscovery()
     } else {
@@ -246,6 +297,9 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
 
   fun setFullscreen(fullscreen: Boolean) {
     isFullscreen.value = fullscreen
+    if (!fullscreen) {
+      inputManager.resetAll("Выход из полного экрана")
+    }
   }
 
   fun requestStartStream() {
@@ -275,6 +329,30 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
     controller.sendStreamSettings(updated)
   }
 
+  fun updateLowLatencyMode(enabled: Boolean) {
+    val updated = streamConfig.value.copy(lowLatencyMode = enabled)
+    streamConfig.value = updated
+    controller.sendStreamSettings(updated)
+  }
+
+  fun updateAdaptiveQuality(enabled: Boolean) {
+    val updated = streamConfig.value.copy(adaptiveQuality = enabled)
+    streamConfig.value = updated
+    controller.sendStreamSettings(updated)
+  }
+
+  fun setInputForwardingEnabled(enabled: Boolean) {
+    inputManager.setInputForwardingEnabled(enabled)
+  }
+
+  fun setPointerCaptureEnabled(enabled: Boolean) {
+    inputManager.setPointerCaptureEnabled(enabled)
+  }
+
+  fun resetInputState() {
+    inputManager.resetAll("Сброс пользователем на CLIENT")
+  }
+
   fun disconnect() {
     isFullscreen.value = false
     controller.disconnect()
@@ -294,6 +372,7 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
 
   override fun onCleared() {
     stopDiscovery()
+    inputManager.stopDeviceMonitoring()
     super.onCleared()
   }
 }

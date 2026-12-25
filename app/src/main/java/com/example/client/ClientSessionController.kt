@@ -1,11 +1,13 @@
 package com.example.client
 
 import android.content.Context
+import com.example.client.input.ClientInputManager
 import com.example.core.model.ClientConnectionState
 import com.example.core.model.ClientStreamingState
 import com.example.core.model.DiscoveredHost
 import com.example.core.model.HostAppInfo
 import com.example.core.model.LaunchFeedback
+import com.example.core.model.RemoteHostInputStatus
 import com.example.core.model.StreamConfig
 import com.example.core.network.AppsListResponse
 import com.example.core.network.AuthRequest
@@ -15,8 +17,15 @@ import com.example.core.network.EncryptedEnvelope
 import com.example.core.network.GameStationProtocol
 import com.example.core.network.GetAppsRequest
 import com.example.core.network.HelloChallenge
+import com.example.core.network.HostInputStatusDto
+import com.example.core.network.InputResetDto
+import com.example.core.network.InputStateSyncDto
+import com.example.core.network.KeyInputDto
 import com.example.core.network.LaunchAppRequest
 import com.example.core.network.LaunchAppResponse
+import com.example.core.network.MouseButtonInputDto
+import com.example.core.network.MouseMoveInputDto
+import com.example.core.network.MouseScrollInputDto
 import com.example.core.network.PingPayload
 import com.example.core.network.PongPayload
 import com.example.core.network.RtcIceDto
@@ -32,6 +41,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -44,11 +54,13 @@ import java.util.UUID
 class ClientSessionController(
   private val context: Context,
   private val streamingManager: ClientStreamingManager,
+  private val inputManager: ClientInputManager,
 ) {
 
   private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
   private val transport = WebSocketClientTransport()
   private val clientId = UUID.randomUUID().toString()
+  private val incomingQueue = Channel<String>(Channel.UNLIMITED)
 
   private val moshi = GameStationProtocol.moshi
   private val wireAdapter = moshi.adapter(WireEnvelope::class.java)
@@ -68,6 +80,13 @@ class ClientSessionController(
   private val streamStopAdapter = moshi.adapter(StreamStopDto::class.java)
   private val rtcSdpAdapter = moshi.adapter(RtcSdpDto::class.java)
   private val rtcIceAdapter = moshi.adapter(RtcIceDto::class.java)
+  private val mouseMoveAdapter = moshi.adapter(MouseMoveInputDto::class.java)
+  private val mouseButtonAdapter = moshi.adapter(MouseButtonInputDto::class.java)
+  private val mouseScrollAdapter = moshi.adapter(MouseScrollInputDto::class.java)
+  private val keyInputAdapter = moshi.adapter(KeyInputDto::class.java)
+  private val inputSyncAdapter = moshi.adapter(InputStateSyncDto::class.java)
+  private val inputResetAdapter = moshi.adapter(InputResetDto::class.java)
+  private val hostInputStatusAdapter = moshi.adapter(HostInputStatusDto::class.java)
 
   private val _connectionState = MutableStateFlow<ClientConnectionState>(ClientConnectionState.Disconnected)
   val connectionState: StateFlow<ClientConnectionState> = _connectionState.asStateFlow()
@@ -86,6 +105,8 @@ class ClientSessionController(
   private var localKeyPair: KeyPair? = null
   private var serverPublicKeyBase64: String? = null
   private var saltBase64: String? = null
+
+  @Volatile
   private var sessionKeys: SessionCryptoManager.SessionKeys? = null
   private var heartbeatJob: Job? = null
   private var reconnectJob: Job? = null
@@ -97,6 +118,12 @@ class ClientSessionController(
   private var wasAuthenticatedOnce = false
 
   init {
+    scope.launch {
+      for (msg in incomingQueue) {
+        handleMessage(msg)
+      }
+    }
+
     streamingManager.signalingDelegate = object : ClientStreamingManager.SignalingDelegate {
       override fun sendAnswer(sdp: RtcSdpDto) {
         sendEncryptedCommand(
@@ -111,6 +138,54 @@ class ClientSessionController(
           bodyJson = rtcIceAdapter.toJson(ice),
         )
       }
+
+      override fun requestStreamRefresh() {
+        requestStartStream(streamingManager.currentConfig)
+      }
+    }
+
+    inputManager.transportDelegate = object : ClientInputManager.TransportDelegate {
+      override fun sendMouseMove(dto: MouseMoveInputDto) {
+        sendEncryptedCommand(
+          action = GameStationProtocol.ACTION_INPUT_MOUSE_MOVE,
+          bodyJson = mouseMoveAdapter.toJson(dto),
+        )
+      }
+
+      override fun sendMouseButton(dto: MouseButtonInputDto) {
+        sendEncryptedCommand(
+          action = GameStationProtocol.ACTION_INPUT_MOUSE_BUTTON,
+          bodyJson = mouseButtonAdapter.toJson(dto),
+        )
+      }
+
+      override fun sendMouseScroll(dto: MouseScrollInputDto) {
+        sendEncryptedCommand(
+          action = GameStationProtocol.ACTION_INPUT_MOUSE_SCROLL,
+          bodyJson = mouseScrollAdapter.toJson(dto),
+        )
+      }
+
+      override fun sendKey(dto: KeyInputDto) {
+        sendEncryptedCommand(
+          action = GameStationProtocol.ACTION_INPUT_KEY,
+          bodyJson = keyInputAdapter.toJson(dto),
+        )
+      }
+
+      override fun sendStateSync(dto: InputStateSyncDto) {
+        sendEncryptedCommand(
+          action = GameStationProtocol.ACTION_INPUT_SYNC,
+          bodyJson = inputSyncAdapter.toJson(dto),
+        )
+      }
+
+      override fun sendInputReset(dto: InputResetDto) {
+        sendEncryptedCommand(
+          action = GameStationProtocol.ACTION_INPUT_RESET,
+          bodyJson = inputResetAdapter.toJson(dto),
+        )
+      }
     }
   }
 
@@ -121,6 +196,8 @@ class ClientSessionController(
     wasAuthenticatedOnce = false
     _hostApps.value = emptyList()
     _launchFeedback.value = null
+    inputManager.resetAll("Новое подключение")
+    inputManager.updateRemoteHostStatus(RemoteHostInputStatus())
     streamingManager.stopStreaming(ClientStreamingState.Idle)
     openSocketAttempt(host, pairingPin.trim(), isReconnect = false)
   }
@@ -150,9 +227,7 @@ class ClientSessionController(
         }
 
         override fun onMessage(text: String) {
-          scope.launch {
-            handleMessage(text)
-          }
+          incomingQueue.trySend(text)
         }
 
         override fun onClosed(reason: String) {
@@ -169,6 +244,7 @@ class ClientSessionController(
   private fun handleUnexpectedDisconnect(reason: String) {
     heartbeatJob?.cancel()
     sessionKeys = null
+    inputManager.resetAll("Потеряно соединение")
     streamingManager.stopStreaming(ClientStreamingState.Idle)
 
     if (manualDisconnect) {
@@ -234,6 +310,7 @@ class ClientSessionController(
 
   fun requestStartStream(config: StreamConfig) {
     if (sessionKeys == null) return
+    streamingManager.updateDesiredConfig(config)
     streamingManager.onWaitingForHost("Запрос запуска трансляции отправлен на HOST…")
     sendEncryptedCommand(
       action = GameStationProtocol.ACTION_STREAM_REQUEST,
@@ -242,12 +319,15 @@ class ClientSessionController(
           resolution = config.resolution.label,
           fps = config.fps,
           bitrateKbps = config.bitrateKbps,
+          lowLatencyMode = config.lowLatencyMode,
+          adaptiveQuality = config.adaptiveQuality,
         ),
       ),
     )
   }
 
   fun sendStreamSettings(config: StreamConfig) {
+    streamingManager.updateDesiredConfig(config)
     if (sessionKeys == null) return
     sendEncryptedCommand(
       action = GameStationProtocol.ACTION_STREAM_SETTINGS,
@@ -256,12 +336,15 @@ class ClientSessionController(
           resolution = config.resolution.label,
           fps = config.fps,
           bitrateKbps = config.bitrateKbps,
+          lowLatencyMode = config.lowLatencyMode,
+          adaptiveQuality = config.adaptiveQuality,
         ),
       ),
     )
   }
 
   fun requestStopStream() {
+    inputManager.resetAll("Трансляция остановлена на CLIENT")
     if (sessionKeys != null) {
       sendEncryptedCommand(
         action = GameStationProtocol.ACTION_STREAM_STOP,
@@ -278,6 +361,7 @@ class ClientSessionController(
     reconnectJob = null
     heartbeatJob?.cancel()
     heartbeatJob = null
+    inputManager.resetAll("Отключение CLIENT")
     sessionKeys = null
     localKeyPair = null
     serverPublicKeyBase64 = null
@@ -286,6 +370,7 @@ class ClientSessionController(
     transport.disconnect()
     _hostApps.value = emptyList()
     _isLoadingApps.value = false
+    inputManager.updateRemoteHostStatus(RemoteHostInputStatus())
     _connectionState.value = ClientConnectionState.Disconnected
   }
 
@@ -473,6 +558,18 @@ class ClientSessionController(
         val ice = runCatching { rtcIceAdapter.fromJson(command.bodyJson) }.getOrNull() ?: return
         streamingManager.onIceCandidateReceived(ice)
       }
+
+      GameStationProtocol.ACTION_HOST_INPUT_STATUS -> {
+        val dto = runCatching { hostInputStatusAdapter.fromJson(command.bodyJson) }.getOrNull() ?: return
+        inputManager.updateRemoteHostStatus(
+          RemoteHostInputStatus(
+            serviceConnected = dto.serviceConnected,
+            serviceEnabled = dto.serviceEnabled,
+            supportsImeKeyEvents = dto.supportsImeKeyEvents,
+            message = dto.message,
+          ),
+        )
+      }
     }
   }
 
@@ -484,7 +581,8 @@ class ClientSessionController(
           action = GameStationProtocol.ACTION_PING,
           bodyJson = pingAdapter.toJson(PingPayload(sentAtMs = System.currentTimeMillis())),
         )
-        delay(5000L)
+        inputManager.sendStateSyncIfNeeded()
+        delay(2500L)
       }
     }
   }

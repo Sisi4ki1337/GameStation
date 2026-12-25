@@ -4,6 +4,7 @@ import android.content.Context
 import com.example.client.ClientSessionController
 import com.example.client.ClientStreamingManager
 import com.example.client.RecentHostsStore
+import com.example.client.input.ClientInputManager
 import com.example.core.discovery.LanDeviceDiscovery
 import com.example.core.input.AndroidInputCapabilityInspector
 import com.example.core.streaming.AndroidStreamingCapabilityInspector
@@ -21,7 +22,8 @@ class AppContainer private constructor(context: Context) {
   val hostController = HostServerController(appContext, hostAppCatalog, discovery, hostStreamingManager)
   val recentHostsStore = RecentHostsStore(appContext)
   val clientStreamingManager = ClientStreamingManager(webRtcFactory)
-  val clientController = ClientSessionController(appContext, clientStreamingManager)
+  val clientInputManager = ClientInputManager(appContext)
+  val clientController = ClientSessionController(appContext, clientStreamingManager, clientInputManager)
   val streamingInspector = AndroidStreamingCapabilityInspector()
   val inputInspector = AndroidInputCapabilityInspector()
 

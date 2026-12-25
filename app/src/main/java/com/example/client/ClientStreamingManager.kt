@@ -1,6 +1,7 @@
 package com.example.client
 
 import com.example.core.model.ClientStreamingState
+import com.example.core.model.StreamConfig
 import com.example.core.model.StreamStats
 import com.example.core.network.RtcIceDto
 import com.example.core.network.RtcSdpDto
@@ -36,6 +37,7 @@ class ClientStreamingManager(
   interface SignalingDelegate {
     fun sendAnswer(sdp: RtcSdpDto)
     fun sendIceCandidate(ice: RtcIceDto)
+    fun requestStreamRefresh()
   }
 
   private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -55,15 +57,31 @@ class ClientStreamingManager(
   @Volatile
   var signalingDelegate: SignalingDelegate? = null
 
+  @Volatile
+  var currentConfig: StreamConfig = StreamConfig()
+
   private var peerConnection: PeerConnection? = null
   private var hasRemoteDescription: Boolean = false
   private val pendingRemoteIce = mutableListOf<IceCandidate>()
   private var statsJob: Job? = null
+  private var iceRecoveryJob: Job? = null
+
   private var lastBytesReceived: Long = 0L
   private var lastFramesDecoded: Long = 0L
+  private var lastDecodeTimeSec: Double = 0.0
+  private var lastJitterBufferDelaySec: Double = 0.0
+  private var lastJitterEmittedCount: Long = 0L
+  private var lastPacketsLost: Long = 0L
+  private var lastPacketsReceived: Long = 0L
   private var lastStatsTimeMs: Long = 0L
 
+  fun updateDesiredConfig(config: StreamConfig) {
+    currentConfig = config
+  }
+
   fun onOfferReceived(dto: RtcSdpDto) {
+    iceRecoveryJob?.cancel()
+    iceRecoveryJob = null
     _streamingState.value = ClientStreamingState.Negotiating
     val pc = ensurePeerConnection()
     if (pc == null) {
@@ -76,9 +94,16 @@ class ClientStreamingManager(
       pendingRemoteIce.clear()
     }
 
+    val cfg = currentConfig
+    val minKbps = (cfg.bitrateKbps / 3).coerceAtLeast(800)
     val offerSdp = SessionDescription(
       SessionDescription.Type.OFFER,
-      WebRtcFactoryHolder.preferH264InSdp(dto.sdp),
+      WebRtcFactoryHolder.preferH264InSdp(
+        sdp = dto.sdp,
+        targetBitrateKbps = cfg.bitrateKbps,
+        minBitrateKbps = minKbps,
+        lowLatencyMode = cfg.lowLatencyMode,
+      ),
     )
 
     pc.setRemoteDescription(
@@ -101,7 +126,12 @@ class ClientStreamingManager(
               override fun onCreateSuccess(answer: SessionDescription) {
                 val h264Answer = SessionDescription(
                   answer.type,
-                  WebRtcFactoryHolder.preferH264InSdp(answer.description),
+                  WebRtcFactoryHolder.preferH264InSdp(
+                    sdp = answer.description,
+                    targetBitrateKbps = cfg.bitrateKbps,
+                    minBitrateKbps = minKbps,
+                    lowLatencyMode = cfg.lowLatencyMode,
+                  ),
                 )
                 pc.setLocalDescription(
                   object : SimpleSdpObserver() {
@@ -163,6 +193,8 @@ class ClientStreamingManager(
   }
 
   fun stopStreaming(nextState: ClientStreamingState = ClientStreamingState.Idle) {
+    iceRecoveryJob?.cancel()
+    iceRecoveryJob = null
     statsJob?.cancel()
     statsJob = null
     _remoteVideoTrack.value = null
@@ -187,7 +219,7 @@ class ClientStreamingManager(
     }
 
     val factory = webRtcFactory.peerConnectionFactory
-    val rtcConfig = webRtcFactory.buildLanRtcConfiguration()
+    val rtcConfig = webRtcFactory.buildLanRtcConfiguration(lowLatencyMode = currentConfig.lowLatencyMode)
 
     val created = factory.createPeerConnection(
       rtcConfig,
@@ -199,6 +231,8 @@ class ClientStreamingManager(
           when (newState) {
             PeerConnection.IceConnectionState.CONNECTED,
             PeerConnection.IceConnectionState.COMPLETED -> {
+              iceRecoveryJob?.cancel()
+              iceRecoveryJob = null
               if (_remoteVideoTrack.value != null) {
                 _streamingState.value = ClientStreamingState.Streaming
               }
@@ -206,10 +240,12 @@ class ClientStreamingManager(
             PeerConnection.IceConnectionState.DISCONNECTED -> {
               if (_streamingState.value is ClientStreamingState.Streaming) {
                 _streamingState.value = ClientStreamingState.ReconnectingIce
+                scheduleIceRecovery(delayMs = 3500L)
               }
             }
             PeerConnection.IceConnectionState.FAILED -> {
               _streamingState.value = ClientStreamingState.ReconnectingIce
+              scheduleIceRecovery(delayMs = 1000L)
             }
             else -> Unit
           }
@@ -260,10 +296,26 @@ class ClientStreamingManager(
     return created
   }
 
+  private fun scheduleIceRecovery(delayMs: Long) {
+    if (iceRecoveryJob?.isActive == true) return
+    iceRecoveryJob = scope.launch {
+      delay(delayMs)
+      if (!isActive) return@launch
+      if (_streamingState.value is ClientStreamingState.ReconnectingIce) {
+        signalingDelegate?.requestStreamRefresh()
+      }
+    }
+  }
+
   private fun startStatsPolling() {
     statsJob?.cancel()
     lastBytesReceived = 0L
     lastFramesDecoded = 0L
+    lastDecodeTimeSec = 0.0
+    lastJitterBufferDelaySec = 0.0
+    lastJitterEmittedCount = 0L
+    lastPacketsLost = 0L
+    lastPacketsReceived = 0L
     lastStatsTimeMs = System.currentTimeMillis()
 
     statsJob = scope.launch {
@@ -272,24 +324,54 @@ class ClientStreamingManager(
         pc.getStats { report ->
           var bytesReceived = 0L
           var framesDecoded = 0L
+          var framesDropped = 0L
           var reportedFps = 0
           var width = 0
           var height = 0
           var decoder = ""
           var packetsLost = 0L
+          var packetsReceived = 0L
+          var jitterMs: Double? = null
+          var decodeTimeSec = 0.0
+          var jitterBufferDelaySec = 0.0
+          var jitterEmitted = 0L
+          var rttMs: Long? = null
 
           report.statsMap.values.forEach { stat ->
-            if (stat.type == "inbound-rtp") {
-              val members = stat.members
-              val kind = members["kind"]?.toString() ?: members["mediaType"]?.toString()
-              if (kind == "video") {
-                bytesReceived = (members["bytesReceived"] as? Number)?.toLong() ?: bytesReceived
-                framesDecoded = (members["framesDecoded"] as? Number)?.toLong() ?: framesDecoded
-                reportedFps = (members["framesPerSecond"] as? Number)?.toDouble()?.roundToInt() ?: 0
-                width = (members["frameWidth"] as? Number)?.toInt() ?: width
-                height = (members["frameHeight"] as? Number)?.toInt() ?: height
-                decoder = members["decoderImplementation"]?.toString().orEmpty()
-                packetsLost = (members["packetsLost"] as? Number)?.toLong() ?: packetsLost
+            val members = stat.members
+            when (stat.type) {
+              "inbound-rtp" -> {
+                val kind = members["kind"]?.toString() ?: members["mediaType"]?.toString()
+                if (kind == "video") {
+                  bytesReceived = (members["bytesReceived"] as? Number)?.toLong() ?: bytesReceived
+                  framesDecoded = (members["framesDecoded"] as? Number)?.toLong() ?: framesDecoded
+                  framesDropped = (members["framesDropped"] as? Number)?.toLong() ?: framesDropped
+                  reportedFps = (members["framesPerSecond"] as? Number)?.toDouble()?.roundToInt() ?: 0
+                  width = (members["frameWidth"] as? Number)?.toInt() ?: width
+                  height = (members["frameHeight"] as? Number)?.toInt() ?: height
+                  decoder = members["decoderImplementation"]?.toString().orEmpty()
+                  packetsLost = (members["packetsLost"] as? Number)?.toLong() ?: packetsLost
+                  packetsReceived = (members["packetsReceived"] as? Number)?.toLong() ?: packetsReceived
+                  decodeTimeSec = (members["totalDecodeTime"] as? Number)?.toDouble() ?: decodeTimeSec
+                  jitterBufferDelaySec =
+                    (members["jitterBufferDelay"] as? Number)?.toDouble() ?: jitterBufferDelaySec
+                  jitterEmitted =
+                    (members["jitterBufferEmittedCount"] as? Number)?.toLong() ?: jitterEmitted
+                  val j = (members["jitter"] as? Number)?.toDouble()
+                  if (j != null && j >= 0.0) {
+                    jitterMs = j * 1000.0
+                  }
+                }
+              }
+              "candidate-pair" -> {
+                val state = members["state"]?.toString()
+                val nominated = members["nominated"] as? Boolean ?: false
+                if (state == "succeeded" || nominated) {
+                  val cRttSec = (members["currentRoundTripTime"] as? Number)?.toDouble()
+                  if (cRttSec != null && cRttSec >= 0.0) {
+                    rttMs = (cRttSec * 1000.0).roundToInt().toLong()
+                  }
+                }
               }
             }
           }
@@ -309,21 +391,68 @@ class ClientStreamingManager(
             0
           }
 
+          val avgDecodeMs = if (lastFramesDecoded > 0L && framesDecoded > lastFramesDecoded) {
+            val dFrames = (framesDecoded - lastFramesDecoded).toDouble()
+            val dSec = (decodeTimeSec - lastDecodeTimeSec).coerceAtLeast(0.0)
+            (dSec / dFrames) * 1000.0
+          } else {
+            null
+          }
+
+          val avgJitterBufferMs = if (lastJitterEmittedCount > 0L && jitterEmitted > lastJitterEmittedCount) {
+            val dEmitted = (jitterEmitted - lastJitterEmittedCount).toDouble()
+            val dSec = (jitterBufferDelaySec - lastJitterBufferDelaySec).coerceAtLeast(0.0)
+            (dSec / dEmitted) * 1000.0
+          } else {
+            null
+          }
+
+          val deltaLost = (packetsLost - lastPacketsLost).coerceAtLeast(0L)
+          val deltaRx = (packetsReceived - lastPacketsReceived).coerceAtLeast(0L)
+          val intervalTotal = deltaLost + deltaRx
+          val lossPercent = if (intervalTotal > 0L) {
+            ((deltaLost.toDouble() / intervalTotal.toDouble()) * 100.0).coerceIn(0.0, 100.0)
+          } else if (packetsReceived + packetsLost > 0L) {
+            ((packetsLost.toDouble() / (packetsReceived + packetsLost).toDouble()) * 100.0)
+              .coerceIn(0.0, 100.0)
+          } else {
+            0.0
+          }
+
           lastBytesReceived = bytesReceived
           lastFramesDecoded = framesDecoded
+          lastDecodeTimeSec = decodeTimeSec
+          lastJitterBufferDelaySec = jitterBufferDelaySec
+          lastJitterEmittedCount = jitterEmitted
+          lastPacketsLost = packetsLost
+          lastPacketsReceived = packetsReceived
           lastStatsTimeMs = now
+
+          val hwClass = WebRtcFactoryHolder.classifyCodecImplementation(decoder)
+            ?: if (decoder.isBlank()) webRtcFactory.hardwareSupport.hasHardwareH264Decoder else null
+          val resolvedCodec = decoder.ifBlank {
+            if (webRtcFactory.hardwareSupport.hasHardwareH264Decoder) "MediaCodec H.264" else "H.264"
+          }
 
           _stats.value = _stats.value.copy(
             fps = fps,
             bitrateKbps = kbps,
             width = width,
             height = height,
-            codecName = decoder.ifBlank { "H.264" },
+            codecName = resolvedCodec,
+            isHardwareCodec = hwClass,
+            codecDetail = decoder,
             iceState = pc.iceConnectionState().name,
             packetsLost = packetsLost,
+            packetLossPercent = lossPercent,
+            rttMs = rttMs,
+            jitterMs = jitterMs,
+            processingTimeMs = avgDecodeMs,
+            jitterBufferDelayMs = avgJitterBufferMs,
+            framesDropped = framesDropped,
           )
         }
-        delay(1000L)
+        delay(500L)
       }
     }
   }

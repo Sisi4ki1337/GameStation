@@ -49,4 +49,6 @@
     <string name="notification_host_running">Локальный сервер связи и обнаружения активен</string>
     <string name="notification_capture_channel_name">Захват экрана GameStation</string>
     <string name="notification_capture_running">Идёт передача экрана по WebRTC</string>
+    <string name="accessibility_service_label">GameStation Удалённый ввод</string>
+    <string name="accessibility_service_description">Позволяет принимать команды мыши, прокрутки и клавиатуры с устройства CLIENT без root и ADB. Включается пользователем вручную.</string>
 </resources>
