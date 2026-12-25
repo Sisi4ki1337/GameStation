@@ -1,11 +1,17 @@
-import com.google.gms.googleservices.GoogleServicesPlugin.MissingGoogleServicesStrategy
+
+import java.util.Base64
+import javax.inject.Inject
+import org.gradle.api.DefaultTask
+import org.gradle.api.file.RegularFileProperty
+import org.gradle.api.tasks.Internal
+import org.gradle.api.tasks.TaskAction
+import org.gradle.process.ExecOperations
 
 plugins {
   alias(libs.plugins.android.application)
   alias(libs.plugins.kotlin.compose)
   alias(libs.plugins.google.devtools.ksp)
   alias(libs.plugins.secrets)
-  alias(libs.plugins.google.services)
 }
 
 android {
@@ -78,7 +84,82 @@ secrets {
   ignoreList.add("FIREBASE_APPCHECK_DEBUG_TOKEN")
 }
 
-googleServices { missingGoogleServicesStrategy = MissingGoogleServicesStrategy.WARN }
+val hasGoogleServicesConfig =
+  listOf(
+      "google-services.json",
+      "src/debug/google-services.json",
+      "src/release/google-services.json",
+    )
+    .any { layout.projectDirectory.file(it).asFile.exists() }
+
+if (hasGoogleServicesConfig) {
+  apply(plugin = libs.plugins.google.services.get().pluginId)
+}
+
+abstract class EnsureDebugKeystoreTask : DefaultTask() {
+  @get:Internal abstract val keystoreFile: RegularFileProperty
+
+  @get:Internal abstract val base64KeystoreFile: RegularFileProperty
+
+  @get:Inject abstract val execOperations: ExecOperations
+
+  @TaskAction
+  fun ensure() {
+    val target = keystoreFile.get().asFile
+    if (target.exists()) return
+    target.parentFile?.mkdirs()
+
+    val base64Source = base64KeystoreFile.get().asFile
+    if (base64Source.exists()) {
+      val decoded = Base64.getMimeDecoder().decode(base64Source.readText())
+      target.writeBytes(decoded)
+      return
+    }
+
+    val javaHome = System.getProperty("java.home")
+    val keytoolExe = File(javaHome, "bin/keytool").takeIf { it.exists() }?.absolutePath ?: "keytool"
+    execOperations.exec {
+      commandLine(
+        keytoolExe,
+        "-genkeypair",
+        "-keystore",
+        target.absolutePath,
+        "-storepass",
+        "android",
+        "-keypass",
+        "android",
+        "-alias",
+        "androiddebugkey",
+        "-keyalg",
+        "RSA",
+        "-keysize",
+        "2048",
+        "-validity",
+        "10000",
+        "-dname",
+        "CN=Android Debug,O=Android,C=US",
+      )
+    }
+  }
+}
+
+val ensureDebugKeystore =
+  tasks.register<EnsureDebugKeystoreTask>("ensureDebugKeystore") {
+    keystoreFile.set(rootProject.layout.projectDirectory.file("debug.keystore"))
+    base64KeystoreFile.set(rootProject.layout.projectDirectory.file("debug.keystore.base64"))
+  }
+
+tasks
+  .matching {
+    it.name in
+      setOf(
+        "validateSigningDebug",
+        "validateSigningDebugAndroidTest",
+        "writeDebugSigningConfigVersions",
+        "packageDebug",
+      )
+  }
+  .configureEach { dependsOn(ensureDebugKeystore) }
 
 // Some unused dependencies are commented out below instead of being removed.
 // This makes it easy to add them back in the future if needed.
