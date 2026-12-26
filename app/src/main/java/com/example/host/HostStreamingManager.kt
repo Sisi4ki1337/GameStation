@@ -2,14 +2,19 @@ package com.example.host
 
 import android.content.Context
 import android.content.Intent
+import android.hardware.display.DisplayManager
 import android.media.projection.MediaProjection
 import android.os.Build
+import android.util.DisplayMetrics
+import android.util.Log
+import android.view.Display
 import android.view.WindowManager
 import com.example.core.model.HostStreamingState
 import com.example.core.model.StreamBottleneck
 import com.example.core.model.StreamConfig
 import com.example.core.model.StreamResolution
 import com.example.core.model.StreamStats
+import com.example.core.network.DeviceProfileProvider
 import com.example.core.network.RtcIceDto
 import com.example.core.network.RtcSdpDto
 import com.example.core.network.StreamStatusDto
@@ -83,12 +88,20 @@ class HostStreamingManager(
   private var statsJob: Job? = null
   private var lastBytesSent: Long = 0L
   private var lastFramesEncoded: Long = 0L
+  private var lastFramesCaptured: Long = 0L
+  private var lastPacketsSent: Long = 0L
+  private var lastPacketSendDelaySec: Double = 0.0
   private var lastEncodeTimeSec: Double = 0.0
   private var lastPacketsLost: Long = 0L
+  private var lastNackCount: Long = 0L
+  private var lastPliCount: Long = 0L
   private var lastStatsTimeMs: Long = 0L
+  private var smoothedAvailableBitrateKbps: Double = 0.0
   private var congestionStreak: Int = 0
   private var healthyStreak: Int = 0
   private var adaptiveNote: String = ""
+  private var capabilityClampNote: String = ""
+  private val wifiLock by lazy { webRtcFactory.createWifiLock("GameStationHostStream") }
 
   private class ClientRtcPeer(
     val sessionId: String,
@@ -103,46 +116,57 @@ class HostStreamingManager(
 
   fun updateConfig(newConfig: StreamConfig) {
     val previous = _config.value
-    _config.value = newConfig
-    effectiveConfig = newConfig
+    val (realLong, realShort) = currentRealDisplayDimensions()
+    val (clamped, clampNote) = WebRtcFactoryHolder.clampToEncoderCapabilities(
+      requested = newConfig,
+      caps = webRtcFactory.h264Capabilities.encoder,
+      physicalLongEdge = realLong,
+      physicalShortEdge = realShort,
+    )
+    _config.value = clamped
+    effectiveConfig = clamped
     congestionStreak = 0
     healthyStreak = 0
-    adaptiveNote = ""
+    capabilityClampNote = clampNote
+    adaptiveNote = clampNote
 
     val state = _streamingState.value
     if (state is HostStreamingState.Streaming) {
-      if (previous.lowLatencyMode != newConfig.lowLatencyMode) {
-        runCatching { videoSource?.setIsScreencast(!newConfig.lowLatencyMode) }
+      if (previous.lowLatencyMode != clamped.lowLatencyMode) {
+        runCatching { videoSource?.setIsScreencast(!clamped.lowLatencyMode) }
       }
-      val (w, h) = computeCaptureDimensions(newConfig, currentScreenAspectRatio())
-      val formatChanged =
-        w != captureWidth || h != captureHeight || previous.fps != newConfig.fps
+      val (w, h) = computeCaptureDimensions(clamped, currentScreenAspectRatio())
+      val dimsChanged = w != captureWidth || h != captureHeight
+      val fpsChanged = previous.fps != clamped.fps
       captureWidth = w
       captureHeight = h
-      if (formatChanged) {
+      if (dimsChanged || fpsChanged) {
         runCatching {
-          videoSource?.adaptOutputFormat(w, h, newConfig.fps)
-          videoCapturer?.changeCaptureFormat(w, h, newConfig.fps)
+          videoSource?.adaptOutputFormat(w, h, clamped.fps)
+          // Avoid stopping/restarting ScreenCapturerAndroid VirtualDisplay when only FPS changes.
+          if (dimsChanged) {
+            videoCapturer?.changeCaptureFormat(w, h, clamped.fps)
+          }
         }
       }
       peers.values.forEach { peer ->
         applySenderParameters(
           sender = peer.videoSender,
-          cfg = newConfig,
+          cfg = clamped,
           peer = peer,
-          forceBitrateUpdate = previous.bitrateKbps != newConfig.bitrateKbps,
+          forceBitrateUpdate = previous.bitrateKbps != clamped.bitrateKbps,
         )
       }
       _streamingState.value = state.copy(
         width = w,
         height = h,
-        fps = newConfig.fps,
-        bitrateKbps = newConfig.bitrateKbps,
-        lowLatencyMode = newConfig.lowLatencyMode,
-        adaptiveQuality = newConfig.adaptiveQuality,
-        adaptationSummary = "",
+        fps = clamped.fps,
+        bitrateKbps = clamped.bitrateKbps,
+        lowLatencyMode = clamped.lowLatencyMode,
+        adaptiveQuality = clamped.adaptiveQuality,
+        adaptationSummary = clampNote,
       )
-      broadcastCurrentStatus("Параметры потока обновлены")
+      broadcastCurrentStatus(clampNote.ifBlank { "Параметры потока обновлены" })
     }
   }
 
@@ -150,11 +174,25 @@ class HostStreamingManager(
     stopCaptureResourcesOnly()
     _streamingState.value = HostStreamingState.Starting
 
-    val currentConfig = _config.value
+    val (realLong, realShort) = currentRealDisplayDimensions()
+    val (currentConfig, clampNote) = WebRtcFactoryHolder.clampToEncoderCapabilities(
+      requested = _config.value,
+      caps = webRtcFactory.h264Capabilities.encoder,
+      physicalLongEdge = realLong,
+      physicalShortEdge = realShort,
+    )
+    runCatching {
+      Log.i(
+        "GameStationHost",
+        "Start capture: display=${realLong}x${realShort} net=${DeviceProfileProvider.describeActiveNetwork(context)} cfg=$currentConfig note='$clampNote'",
+      )
+    }
+    _config.value = currentConfig
     effectiveConfig = currentConfig
     congestionStreak = 0
     healthyStreak = 0
-    adaptiveNote = ""
+    capabilityClampNote = clampNote
+    adaptiveNote = clampNote
 
     val (w, h) = computeCaptureDimensions(currentConfig, currentScreenAspectRatio())
     captureWidth = w
@@ -223,6 +261,7 @@ class HostStreamingManager(
       )
 
       broadcastCurrentStatus("Трансляция экрана активна")
+      wifiLock.acquire()
       val connectedIds = signalingDelegate?.getAuthenticatedSessionIds().orEmpty()
       connectedIds.forEach { sessionId ->
         ensurePeerOfferForClient(sessionId)
@@ -401,7 +440,7 @@ class HostStreamingManager(
     peer.peerConnection.createOffer(
       object : SimpleSdpObserver() {
         override fun onCreateSuccess(sdp: SessionDescription) {
-          val minKbps = (cfg.bitrateKbps / 3).coerceAtLeast(800)
+          val minKbps = (computeBitrateBoundsBps(cfg).first / 1000).coerceAtLeast(500)
           val h264Sdp = WebRtcFactoryHolder.preferH264InSdp(
             sdp = sdp.description,
             targetBitrateKbps = cfg.bitrateKbps,
@@ -435,9 +474,7 @@ class HostStreamingManager(
     peer: ClientRtcPeer,
     forceBitrateUpdate: Boolean = false,
   ) {
-    val maxBps = cfg.bitrateKbps.coerceIn(1000, 20_000) * 1000
-    val minBps = (maxBps / 3).coerceAtLeast(500_000)
-    val startBps = ((maxBps * 4) / 5).coerceIn(minBps, maxBps)
+    val (minBps, startBps, maxBps) = computeBitrateBoundsBps(cfg)
 
     if (sender != null) {
       runCatching {
@@ -476,8 +513,14 @@ class HostStreamingManager(
     statsJob?.cancel()
     lastBytesSent = 0L
     lastFramesEncoded = 0L
+    lastFramesCaptured = 0L
+    lastPacketsSent = 0L
+    lastPacketSendDelaySec = 0.0
     lastEncodeTimeSec = 0.0
     lastPacketsLost = 0L
+    lastNackCount = 0L
+    lastPliCount = 0L
+    smoothedAvailableBitrateKbps = 0.0
     lastStatsTimeMs = 0L
     statsJob = scope.launch {
       while (isActive && _streamingState.value is HostStreamingState.Streaming) {
@@ -509,6 +552,10 @@ class HostStreamingManager(
     val statsMap = report.statsMap
     var bytesSent = 0L
     var framesEncoded = 0L
+    var framesCaptured = 0L
+    var reportedCaptureFps = 0
+    var packetsSent = 0L
+    var totalPacketSendDelaySec = 0.0
     var encodeTimeSec = 0.0
     var fps = 0
     var width = captureWidth
@@ -520,6 +567,7 @@ class HostStreamingManager(
     var nackCount = 0L
     var pliCount = 0L
     var targetBitrateBps = 0L
+    var availableOutgoingBps = 0.0
     var rttMs: Long? = null
     var remotePacketsLost = 0L
     var remoteFractionLost: Double? = null
@@ -533,11 +581,22 @@ class HostStreamingManager(
         "transport" -> {
           selectedPairId = members["selectedCandidatePairId"]?.toString() ?: selectedPairId
         }
+        "media-source" -> {
+          val kind = members["kind"]?.toString() ?: members["mediaType"]?.toString()
+          if (kind == "video") {
+            framesCaptured = (members["frames"] as? Number)?.toLong() ?: framesCaptured
+            reportedCaptureFps = (members["framesPerSecond"] as? Number)?.toDouble()?.roundToInt()
+              ?: reportedCaptureFps
+          }
+        }
         "outbound-rtp" -> {
           val kind = members["kind"]?.toString() ?: members["mediaType"]?.toString()
           if (kind == "video") {
             bytesSent = (members["bytesSent"] as? Number)?.toLong() ?: bytesSent
             framesEncoded = (members["framesEncoded"] as? Number)?.toLong() ?: framesEncoded
+            packetsSent = (members["packetsSent"] as? Number)?.toLong() ?: packetsSent
+            totalPacketSendDelaySec =
+              (members["totalPacketSendDelay"] as? Number)?.toDouble() ?: totalPacketSendDelaySec
             encodeTimeSec = (members["totalEncodeTime"] as? Number)?.toDouble() ?: encodeTimeSec
             fps = (members["framesPerSecond"] as? Number)?.toDouble()?.roundToInt() ?: fps
             width = (members["frameWidth"] as? Number)?.toInt() ?: width
@@ -569,7 +628,7 @@ class HostStreamingManager(
       }
     }
 
-    // Active transport candidate-pair RTT & candidate type (avoid stale candidate pairs)
+    // Active transport candidate-pair RTT, candidate type & GCC available outgoing bitrate
     val selectedPairStat = selectedPairId?.let { statsMap[it] }
       ?: statsMap.values.firstOrNull { stat ->
         stat.type == "candidate-pair" &&
@@ -580,6 +639,10 @@ class HostStreamingManager(
       val cRttSec = (selectedPairStat.members["currentRoundTripTime"] as? Number)?.toDouble()
       if (cRttSec != null && cRttSec >= 0.0 && rttMs == null) {
         rttMs = (cRttSec * 1000.0).roundToInt().toLong()
+      }
+      val avail = (selectedPairStat.members["availableOutgoingBitrate"] as? Number)?.toDouble()
+      if (avail != null && avail > 0.0) {
+        availableOutgoingBps = avail
       }
       val localCandId = selectedPairStat.members["localCandidateId"]?.toString()
       val localCand = localCandId?.let { statsMap[it] }
@@ -593,7 +656,11 @@ class HostStreamingManager(
     val now = System.currentTimeMillis()
     val kbps: Int
     val avgEncodeMs: Double?
+    val avgSendDelayMs: Double?
     val computedFps: Int
+    val captureFps: Int
+    val nackDelta: Long
+    val pliDelta: Long
 
     if (lastStatsTimeMs > 0L) {
       val dtMs = (now - lastStatsTimeMs).coerceAtLeast(1L)
@@ -609,6 +676,12 @@ class HostStreamingManager(
       } else {
         0
       }
+      captureFps = when {
+        reportedCaptureFps > 0 -> reportedCaptureFps
+        framesCaptured > 0L && framesCaptured >= lastFramesCaptured ->
+          (((framesCaptured - lastFramesCaptured) * 1000.0) / dtMs).roundToInt()
+        else -> 0
+      }
       avgEncodeMs = if (framesEncoded > lastFramesEncoded) {
         val dFrames = (framesEncoded - lastFramesEncoded).toDouble()
         val dSec = (encodeTimeSec - lastEncodeTimeSec).coerceAtLeast(0.0)
@@ -616,41 +689,81 @@ class HostStreamingManager(
       } else {
         null
       }
+      avgSendDelayMs = if (packetsSent > lastPacketsSent && totalPacketSendDelaySec >= lastPacketSendDelaySec) {
+        val dPkts = (packetsSent - lastPacketsSent).toDouble()
+        val dSec = (totalPacketSendDelaySec - lastPacketSendDelaySec).coerceAtLeast(0.0)
+        (dSec / dPkts) * 1000.0
+      } else {
+        null
+      }
+      nackDelta = (nackCount - lastNackCount).coerceAtLeast(0L)
+      pliDelta = (pliCount - lastPliCount).coerceAtLeast(0L)
     } else {
       kbps = 0
       computedFps = fps
+      captureFps = reportedCaptureFps
       avgEncodeMs = null
+      avgSendDelayMs = null
+      nackDelta = 0L
+      pliDelta = 0L
     }
+
+    val rawAvailKbps = if (availableOutgoingBps > 0.0) (availableOutgoingBps / 1000.0) else 0.0
+    if (rawAvailKbps > 0.0) {
+      smoothedAvailableBitrateKbps = if (smoothedAvailableBitrateKbps <= 0.0) {
+        rawAvailKbps
+      } else {
+        smoothedAvailableBitrateKbps * 0.70 + rawAvailKbps * 0.30
+      }
+    }
+    val availableBitrateKbps = smoothedAvailableBitrateKbps.roundToInt()
 
     val packetDelta = (remotePacketsLost - lastPacketsLost).coerceAtLeast(0L)
     val lossPercent = remoteFractionLost?.let { (it * 100.0).coerceIn(0.0, 100.0) } ?: 0.0
 
     lastBytesSent = bytesSent
     lastFramesEncoded = framesEncoded
+    lastFramesCaptured = framesCaptured
+    lastPacketsSent = packetsSent
+    lastPacketSendDelaySec = totalPacketSendDelaySec
     lastEncodeTimeSec = encodeTimeSec
     lastPacketsLost = remotePacketsLost
+    lastNackCount = nackCount
+    lastPliCount = pliCount
     lastStatsTimeMs = now
 
     if (_config.value.adaptiveQuality) {
       evaluateAdaptiveQuality(
         rttMs = rttMs,
+        jitterMs = jitterMs,
         lossPercent = lossPercent,
         lostDelta = packetDelta,
+        nackDelta = nackDelta,
+        pliDelta = pliDelta,
         limitationReason = limitationReason,
         avgEncodeMs = avgEncodeMs,
+        avgSendDelayMs = avgSendDelayMs,
+        availableBitrateKbps = availableBitrateKbps,
       )
     }
 
     // Honest codec classification — never claim HW if encoderImplementation is unknown
     val hwClass = WebRtcFactoryHolder.classifyCodecImplementation(encoder)
+    val factoryFallback = webRtcFactory.activeEncoderFallbackReason.value
     val resolvedImpl = when {
       encoder.isNotBlank() -> encoder
       codecMime.isNotBlank() -> codecMime
       else -> "Не определён"
     }
+    val codecFallbackWarning = when {
+      factoryFallback.isNotBlank() -> factoryFallback
+      hwClass == false -> "Внимание: активен программный кодировщик ($resolvedImpl) — аппаратный H.264 не используется"
+      else -> ""
+    }
 
     val frameBudgetMs = 1000.0 / effectiveConfig.fps.coerceAtLeast(15)
     val encodeOverloaded = avgEncodeMs != null && avgEncodeMs > frameBudgetMs * 1.15
+    val queueDelayed = avgSendDelayMs != null && avgSendDelayMs > frameBudgetMs * 1.25
 
     val (bottleneck, bottleneckDetail) = when {
       limitationReason.equals("cpu", ignoreCase = true) ||
@@ -658,19 +771,19 @@ class HostStreamingManager(
         hwClass == false -> {
         val reasonParts = buildList {
           if (limitationReason.equals("cpu", ignoreCase = true)) add("cpu")
-          if (encodeOverloaded) {
-            add(String.format("encode %.1f мс", avgEncodeMs))
-          }
+          if (encodeOverloaded) add(String.format("encode %.1f мс", avgEncodeMs))
           if (hwClass == false) add("SW кодек")
         }
         StreamBottleneck.HOST_ENCODER to reasonParts.joinToString(", ")
       }
       lossPercent > 2.5 ||
         (rttMs != null && rttMs > 90L) ||
+        queueDelayed ||
         limitationReason.equals("bandwidth", ignoreCase = true) -> {
         val reasonParts = buildList {
           if (lossPercent > 2.5) add(String.format("потери %.1f%%", lossPercent))
           if (rttMs != null && rttMs > 90L) add("RTT ${rttMs} мс")
+          if (queueDelayed) add(String.format("очередь %.1f мс", avgSendDelayMs))
           if (limitationReason.equals("bandwidth", ignoreCase = true)) add("bandwidth")
         }
         StreamBottleneck.NETWORK to reasonParts.joinToString(", ")
@@ -678,16 +791,22 @@ class HostStreamingManager(
       else -> StreamBottleneck.NONE to ""
     }
 
+    val encoderCapsSummary = webRtcFactory.h264Capabilities.encoder?.maxProfileSummary().orEmpty()
     _stats.value = _stats.value.copy(
       fps = computedFps,
+      captureFps = captureFps,
+      encodeFps = computedFps,
       bitrateKbps = kbps,
       targetBitrateKbps = if (targetBitrateBps > 0L) (targetBitrateBps / 1000L).toInt() else effectiveConfig.bitrateKbps,
+      availableBitrateKbps = availableBitrateKbps,
       width = width,
       height = height,
       codecName = resolvedImpl,
       codecMimeType = codecMime,
       isHardwareCodec = hwClass,
       codecDetail = encoder,
+      codecFallbackWarning = codecFallbackWarning,
+      mediaCodecMaxProfile = encoderCapsSummary,
       iceState = peer.peerConnection.iceConnectionState().name,
       candidateType = candidateType,
       packetsLost = remotePacketsLost,
@@ -695,11 +814,12 @@ class HostStreamingManager(
       rttMs = rttMs,
       jitterMs = jitterMs,
       processingTimeMs = avgEncodeMs,
+      frameSendDelayMs = avgSendDelayMs,
       keyFramesCount = keyFramesEncoded,
       nackCount = nackCount,
       pliCount = pliCount,
       qualityLimitationReason = limitationReason,
-      adaptiveNote = adaptiveNote,
+      adaptiveNote = adaptiveNote.ifBlank { capabilityClampNote },
       bottleneck = bottleneck,
       bottleneckDetail = bottleneckDetail,
       videoScalingMismatch = width > 0 && height > 0 && (width % 16 != 0 || height % 16 != 0),
@@ -708,91 +828,39 @@ class HostStreamingManager(
 
   private fun evaluateAdaptiveQuality(
     rttMs: Long?,
+    jitterMs: Double?,
     lossPercent: Double,
     lostDelta: Long,
+    nackDelta: Long,
+    pliDelta: Long,
     limitationReason: String,
     avgEncodeMs: Double?,
+    avgSendDelayMs: Double?,
+    availableBitrateKbps: Int,
   ) {
-    val target = _config.value
-    val current = effectiveConfig
-    val frameBudgetMs = 1000.0 / current.fps.coerceAtLeast(15)
-    val encoderOverloaded = limitationReason.equals("cpu", ignoreCase = true) ||
-      (avgEncodeMs != null && avgEncodeMs > frameBudgetMs * 1.15)
-    val encoderComfortable = !limitationReason.equals("cpu", ignoreCase = true) &&
-      (avgEncodeMs == null || avgEncodeMs < frameBudgetMs * 0.85)
-    val networkCongested = lossPercent > 3.5 || lostDelta >= 8 || (rttMs != null && rttMs > 110L) ||
-      limitationReason.equals("bandwidth", ignoreCase = true)
-    val congested = encoderOverloaded || networkCongested
-
-    if (congested) {
-      congestionStreak++
-      healthyStreak = 0
-      if (congestionStreak >= 4) {
-        congestionStreak = 0
-        var updated = current
-        var changed = false
-        // Prefer stepping bitrate gently before dropping resolution or FPS unless encoder is CPU-limited at low bitrate.
-        if (current.bitrateKbps > 2200) {
-          val reduced = ((current.bitrateKbps * 85) / 100).coerceAtLeast(1800)
-          updated = updated.copy(bitrateKbps = reduced)
-          changed = true
-          adaptiveNote = if (encoderOverloaded) {
-            "Нагрузка кодера: битрейт → ${reduced / 1000.0} Мбит/с"
-          } else {
-            "Снижен битрейт → ${reduced / 1000.0} Мбит/с"
-          }
-        } else if (encoderOverloaded && current.fps > 30) {
-          updated = updated.copy(fps = 30)
-          changed = true
-          adaptiveNote = "Нагрузка кодера: снижен FPS → 30"
-        } else if (encoderOverloaded && current.resolution == StreamResolution.FHD_1080P) {
-          updated = updated.copy(resolution = StreamResolution.HD_720P)
-          changed = true
-          adaptiveNote = "Нагрузка кодера: снижено → 720p"
-        } else if (current.fps > 30) {
-          updated = updated.copy(fps = 30)
-          changed = true
-          adaptiveNote = "Адаптивно снижен FPS → 30"
-        } else if (current.resolution == StreamResolution.FHD_1080P) {
-          updated = updated.copy(resolution = StreamResolution.HD_720P)
-          changed = true
-          adaptiveNote = "Адаптивно снижено → 720p"
-        }
-        if (changed) {
-          applyEffectiveAdaptiveConfig(updated)
-        }
-      }
-    } else if (lossPercent < 0.8 && (rttMs == null || rttMs < 45L) &&
-      !limitationReason.equals("bandwidth", ignoreCase = true) &&
-      encoderComfortable
-    ) {
-      congestionStreak = 0
-      if (current != target) {
-        healthyStreak++
-        if (healthyStreak >= 8) {
-          healthyStreak = 0
-          val updated = when {
-            current.resolution != target.resolution ->
-              current.copy(resolution = target.resolution)
-            current.fps != target.fps ->
-              current.copy(fps = target.fps)
-            current.bitrateKbps < target.bitrateKbps -> {
-              val raised = ((current.bitrateKbps * 120) / 100)
-                .coerceAtMost(target.bitrateKbps)
-              current.copy(bitrateKbps = raised)
-            }
-            else -> target
-          }
-          adaptiveNote = if (updated == target) {
-            ""
-          } else {
-            "Восстановление качества → ${updated.bitrateKbps / 1000.0} Мбит/с"
-          }
-          applyEffectiveAdaptiveConfig(updated)
-        }
-      } else {
-        adaptiveNote = ""
-      }
+    val decision = evaluateAdaptiveStep(
+      target = _config.value,
+      current = effectiveConfig,
+      congestionStreak = congestionStreak,
+      healthyStreak = healthyStreak,
+      rttMs = rttMs,
+      jitterMs = jitterMs,
+      lossPercent = lossPercent,
+      lostDelta = lostDelta,
+      nackDelta = nackDelta,
+      pliDelta = pliDelta,
+      limitationReason = limitationReason,
+      avgEncodeMs = avgEncodeMs,
+      avgSendDelayMs = avgSendDelayMs,
+      availableBitrateKbps = availableBitrateKbps,
+    )
+    congestionStreak = decision.nextCongestionStreak
+    healthyStreak = decision.nextHealthyStreak
+    if (decision.nextConfig != effectiveConfig) {
+      adaptiveNote = decision.note
+      applyEffectiveAdaptiveConfig(decision.nextConfig)
+    } else if (decision.clearNote) {
+      adaptiveNote = ""
     }
   }
 
@@ -800,12 +868,17 @@ class HostStreamingManager(
     val previous = effectiveConfig
     effectiveConfig = updated
     val (w, h) = computeCaptureDimensions(updated, currentScreenAspectRatio())
-    if (w != captureWidth || h != captureHeight || updated.fps != previous.fps) {
+    val dimsChanged = w != captureWidth || h != captureHeight
+    val fpsChanged = updated.fps != previous.fps
+    if (dimsChanged || fpsChanged) {
       captureWidth = w
       captureHeight = h
       runCatching {
         videoSource?.adaptOutputFormat(w, h, updated.fps)
-        videoCapturer?.changeCaptureFormat(w, h, updated.fps)
+        // Only recreate VirtualDisplay capture format when dimensions actually change.
+        if (dimsChanged) {
+          videoCapturer?.changeCaptureFormat(w, h, updated.fps)
+        }
       }
     }
     peers.values.forEach { peer ->
@@ -830,6 +903,7 @@ class HostStreamingManager(
   }
 
   private fun stopCaptureResourcesOnly() {
+    wifiLock.release()
     peers.values.forEach { peer ->
       runCatching { peer.peerConnection.close() }
       runCatching { peer.peerConnection.dispose() }
@@ -899,6 +973,30 @@ class HostStreamingManager(
     }
   }
 
+  private fun currentRealDisplayDimensions(): Pair<Int, Int> {
+    val windowManager = context.getSystemService(Context.WINDOW_SERVICE) as? WindowManager
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && windowManager != null) {
+      val bounds = windowManager.currentWindowMetrics.bounds
+      if (bounds.width() > 0 && bounds.height() > 0) {
+        return maxOf(bounds.width(), bounds.height()) to minOf(bounds.width(), bounds.height())
+      }
+    }
+    val realDm = DisplayMetrics()
+    val displayManager = context.getSystemService(DisplayManager::class.java)
+    val defaultDisplay = displayManager?.getDisplay(Display.DEFAULT_DISPLAY)
+    @Suppress("DEPRECATION")
+    val hasReal = defaultDisplay != null && runCatching { defaultDisplay.getRealMetrics(realDm) }.isSuccess
+    if (hasReal && realDm.widthPixels > 0 && realDm.heightPixels > 0) {
+      return maxOf(realDm.widthPixels, realDm.heightPixels) to minOf(realDm.widthPixels, realDm.heightPixels)
+    }
+    val dm = context.resources.displayMetrics
+    return if (dm.widthPixels > 0 && dm.heightPixels > 0) {
+      maxOf(dm.widthPixels, dm.heightPixels) to minOf(dm.widthPixels, dm.heightPixels)
+    } else {
+      0 to 0
+    }
+  }
+
   private fun currentScreenAspectRatio(): Float {
     val windowManager = context.getSystemService(Context.WINDOW_SERVICE) as? WindowManager
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && windowManager != null) {
@@ -906,6 +1004,14 @@ class HostStreamingManager(
       if (bounds.width() > 0 && bounds.height() > 0) {
         return bounds.width().toFloat() / bounds.height().toFloat()
       }
+    }
+    val realDm = DisplayMetrics()
+    val displayManager = context.getSystemService(DisplayManager::class.java)
+    val defaultDisplay = displayManager?.getDisplay(Display.DEFAULT_DISPLAY)
+    @Suppress("DEPRECATION")
+    val hasReal = defaultDisplay != null && runCatching { defaultDisplay.getRealMetrics(realDm) }.isSuccess
+    if (hasReal && realDm.widthPixels > 0 && realDm.heightPixels > 0) {
+      return realDm.widthPixels.toFloat() / realDm.heightPixels.toFloat()
     }
     val dm = context.resources.displayMetrics
     return if (dm.widthPixels > 0 && dm.heightPixels > 0) {
@@ -920,6 +1026,176 @@ class HostStreamingManager(
   }
 
   companion object {
+    data class AdaptiveDecision(
+      val nextConfig: StreamConfig,
+      val nextCongestionStreak: Int,
+      val nextHealthyStreak: Int,
+      val note: String = "",
+      val clearNote: Boolean = false,
+    )
+
+    /**
+     * Derives (minBps, startBps, maxBps) from resolution tier and adaptive flag instead of
+     * a rigid maxBps/3 floor that would block WebRTC GCC from dipping below 4 Mbps at 12 Mbps target.
+     */
+    fun computeBitrateBoundsBps(cfg: StreamConfig): Triple<Int, Int, Int> =
+      WebRtcFactoryHolder.computeBitrateBoundsBps(cfg)
+
+    private fun bitrateFloorForTier(res: StreamResolution): Int = when (res) {
+      StreamResolution.FHD_1080P -> 1800
+      StreamResolution.HD_720P -> 1400
+      StreamResolution.QHD_528P -> 1100
+      StreamResolution.FWVGA_480P -> 900
+    }
+
+    private fun nextLowerResolution(res: StreamResolution): StreamResolution? = when (res) {
+      StreamResolution.FHD_1080P -> StreamResolution.HD_720P
+      StreamResolution.HD_720P -> StreamResolution.QHD_528P
+      StreamResolution.QHD_528P -> StreamResolution.FWVGA_480P
+      StreamResolution.FWVGA_480P -> null
+    }
+
+    private fun nextHigherResolution(current: StreamResolution, target: StreamResolution): StreamResolution? {
+      if (current.ordinal >= target.ordinal) return null
+      return StreamResolution.entries.getOrNull(current.ordinal + 1)
+    }
+
+    private fun minBandwidthForResolutionKbps(res: StreamResolution): Int = when (res) {
+      StreamResolution.FWVGA_480P -> 900
+      StreamResolution.QHD_528P -> 1800
+      StreamResolution.HD_720P -> 2600
+      StreamResolution.FHD_1080P -> 4500
+    }
+
+    /**
+     * Smooth bandwidth- and encode-budget-aware quality adaptation step.
+     * Steps bitrate gently before reducing FPS or resolution (1080p -> 720p -> 528p -> 480p),
+     * and recovers bitrate -> FPS -> resolution one tier at a time.
+     */
+    fun evaluateAdaptiveStep(
+      target: StreamConfig,
+      current: StreamConfig,
+      congestionStreak: Int,
+      healthyStreak: Int,
+      rttMs: Long?,
+      jitterMs: Double?,
+      lossPercent: Double,
+      lostDelta: Long,
+      nackDelta: Long,
+      pliDelta: Long,
+      limitationReason: String,
+      avgEncodeMs: Double?,
+      avgSendDelayMs: Double?,
+      availableBitrateKbps: Int,
+    ): AdaptiveDecision {
+      val frameBudgetMs = 1000.0 / current.fps.coerceAtLeast(15)
+      val encoderOverloaded = limitationReason.equals("cpu", ignoreCase = true) ||
+        (avgEncodeMs != null && avgEncodeMs > frameBudgetMs * 0.98)
+      val encoderComfortable = !limitationReason.equals("cpu", ignoreCase = true) &&
+        (avgEncodeMs == null || avgEncodeMs < frameBudgetMs * 0.80)
+      val sendQueueDelayed = avgSendDelayMs != null && avgSendDelayMs > frameBudgetMs * 1.25
+      val bwConstrained = availableBitrateKbps > 0 &&
+        availableBitrateKbps < (current.bitrateKbps * 85) / 100
+      val severeLoss = lossPercent > 8.0 || lostDelta >= 16 || pliDelta >= 3
+      val networkCongested = lossPercent > 3.0 ||
+        lostDelta >= 8 ||
+        (rttMs != null && rttMs > 100L) ||
+        (jitterMs != null && jitterMs > 28.0) ||
+        nackDelta >= 20 ||
+        sendQueueDelayed ||
+        bwConstrained ||
+        limitationReason.equals("bandwidth", ignoreCase = true)
+
+      if (encoderOverloaded || networkCongested) {
+        val nextCongestion = congestionStreak + 1
+        val threshold = if (severeLoss) 2 else 4
+        if (nextCongestion < threshold) {
+          return AdaptiveDecision(current, nextCongestion, 0)
+        }
+        val tierFloor = bitrateFloorForTier(current.resolution)
+        val lowerRes = nextLowerResolution(current.resolution)
+        var updated = current
+        var note = ""
+        if (current.bitrateKbps > tierFloor + 200) {
+          val pctTarget = (current.bitrateKbps * 85) / 100
+          val bwTarget = if (availableBitrateKbps > 0) {
+            (availableBitrateKbps * 90) / 100
+          } else {
+            pctTarget
+          }
+          val reduced = minOf(pctTarget, bwTarget.coerceAtLeast(tierFloor))
+            .coerceAtLeast(tierFloor)
+          if (reduced < current.bitrateKbps) {
+            updated = current.copy(bitrateKbps = reduced)
+            note = if (encoderOverloaded) {
+              "Нагрузка кодера: битрейт → ${String.format("%.1f", reduced / 1000.0)} Мбит/с"
+            } else {
+              "Адаптация к каналу: битрейт → ${String.format("%.1f", reduced / 1000.0)} Мбит/с"
+            }
+          }
+        } else if (encoderOverloaded && current.fps > 30) {
+          updated = current.copy(fps = 30)
+          note = "Нагрузка кодера: снижен FPS → 30"
+        } else if (lowerRes != null) {
+          updated = current.copy(resolution = lowerRes)
+          note = if (encoderOverloaded) {
+            "Нагрузка кодера: снижено → ${lowerRes.label}"
+          } else {
+            "Адаптивно снижено → ${lowerRes.label}"
+          }
+        } else if (current.fps > 30) {
+          updated = current.copy(fps = 30)
+          note = "Адаптивно снижен FPS → 30"
+        }
+        return AdaptiveDecision(updated, 0, 0, note = note)
+      }
+
+      val networkHealthy = lossPercent < 0.8 &&
+        (rttMs == null || rttMs < 45L) &&
+        (jitterMs == null || jitterMs < 15.0) &&
+        !sendQueueDelayed &&
+        !limitationReason.equals("bandwidth", ignoreCase = true)
+
+      if (networkHealthy && encoderComfortable) {
+        if (current == target) {
+          return AdaptiveDecision(current, 0, 0, clearNote = true)
+        }
+        val nextHealthy = healthyStreak + 1
+        if (nextHealthy < 8) {
+          return AdaptiveDecision(current, 0, nextHealthy)
+        }
+        val canRaiseBitrate = availableBitrateKbps <= 0 ||
+          availableBitrateKbps >= ((current.bitrateKbps * 112) / 100)
+        val higherRes = nextHigherResolution(current.resolution, target.resolution)
+        val canRaiseRes = higherRes != null && (
+          availableBitrateKbps <= 0 ||
+            availableBitrateKbps >= minBandwidthForResolutionKbps(higherRes)
+          )
+        val updated = when {
+          current.bitrateKbps < target.bitrateKbps && canRaiseBitrate -> {
+            val raised = ((current.bitrateKbps * 112) / 100).coerceAtMost(target.bitrateKbps)
+            current.copy(bitrateKbps = raised)
+          }
+          current.fps < target.fps && (availableBitrateKbps <= 0 || availableBitrateKbps >= (current.bitrateKbps * 105) / 100) ->
+            current.copy(fps = target.fps)
+          higherRes != null && canRaiseRes ->
+            current.copy(resolution = higherRes)
+          else -> current
+        }
+        val note = when {
+          updated == target -> ""
+          updated == current -> ""
+          updated.bitrateKbps != current.bitrateKbps ->
+            "Восстановление: битрейт → ${String.format("%.1f", updated.bitrateKbps / 1000.0)} Мбит/с"
+          updated.fps != current.fps -> "Восстановление: FPS → ${updated.fps}"
+          else -> "Восстановление: разрешение → ${updated.resolution.label}"
+        }
+        return AdaptiveDecision(updated, 0, 0, note = note, clearNote = updated == target)
+      }
+
+      return AdaptiveDecision(current, 0, 0)
+    }
+
     /**
      * Aligns capture width & height to multiples of 16 pixels so hardware H.264 encoders/decoders
      * (Qualcomm, MTK, Amlogic on Android 9 TV & Android 14-16 phones) avoid macroblock stride tearing.

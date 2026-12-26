@@ -567,13 +567,14 @@ class HostServerController(
   }
 
   private fun parseStreamConfig(dto: StreamConfigDto): StreamConfig {
-    val res = if (dto.resolution.equals("1080p", ignoreCase = true)) {
-      StreamResolution.FHD_1080P
-    } else {
-      StreamResolution.HD_720P
+    val res = when {
+      dto.resolution.equals("1080p", ignoreCase = true) -> StreamResolution.FHD_1080P
+      dto.resolution.equals("528p", ignoreCase = true) -> StreamResolution.QHD_528P
+      dto.resolution.equals("480p", ignoreCase = true) -> StreamResolution.FWVGA_480P
+      else -> StreamResolution.HD_720P
     }
     val fps = if (dto.fps >= 50) 60 else 30
-    val bitrate = dto.bitrateKbps.coerceIn(1500, 16000)
+    val bitrate = dto.bitrateKbps.coerceIn(900, 16000)
     return StreamConfig(
       resolution = res,
       fps = fps,

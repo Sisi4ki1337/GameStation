@@ -4,6 +4,9 @@ import android.app.UiModeManager
 import android.content.Context
 import android.content.pm.PackageManager
 import android.content.res.Configuration
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.net.wifi.WifiManager
 import android.os.Build
 import com.example.core.model.DeviceProfile
 import java.net.Inet4Address
@@ -38,6 +41,33 @@ object DeviceProfileProvider {
       isTv = isTvMode,
       localIpAddresses = findLocalIpv4Addresses(),
     )
+  }
+
+  /**
+   * Returns a concise active transport description (Ethernet vs Wi-Fi link/RSSI) for diagnostics.
+   */
+  @Suppress("DEPRECATION")
+  fun describeActiveNetwork(context: Context): String {
+    return runCatching {
+      val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        ?: return@runCatching "Сеть: —"
+      val caps = cm.getNetworkCapabilities(cm.activeNetwork) ?: return@runCatching "Сеть: —"
+      when {
+        caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "Ethernet"
+        caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> {
+          val wm = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+          val info = wm?.connectionInfo
+          val speed = info?.linkSpeed ?: -1
+          val rssi = info?.rssi ?: -127
+          buildString {
+            append("Wi-Fi")
+            if (speed > 0) append(" ${speed} Мбит/с")
+            if (rssi > -120) append(" (${rssi} dBm)")
+          }
+        }
+        else -> "LAN"
+      }
+    }.getOrDefault("Сеть: —")
   }
 
   fun findLocalIpv4Addresses(): List<String> {

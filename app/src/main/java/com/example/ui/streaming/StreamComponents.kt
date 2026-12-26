@@ -143,7 +143,7 @@ fun StreamSettingsControls(
       horizontalArrangement = Arrangement.spacedBy(8.dp),
       verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-      StreamResolution.entries.forEach { res ->
+      StreamResolution.entries.filter { it.userSelectable }.forEach { res ->
         val selected = config.resolution == res
         FilterChip(
           selected = selected,
@@ -192,7 +192,7 @@ fun StreamSettingsControls(
       horizontalArrangement = Arrangement.spacedBy(8.dp),
       verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-      listOf(2000, 4000, 6000, 8000, 12000).forEach { kbps ->
+      listOf(2000, 3000, 4000, 6000, 8000, 12000).forEach { kbps ->
         val selected = config.bitrateKbps == kbps
         val label = "${kbps / 1000} Мбит/с"
         FilterChip(
@@ -327,6 +327,27 @@ fun StreamTelemetryBadges(
         textColor = ElectricCyan,
         containerColor = ElectricCyanContainer,
       )
+      if (stats.captureFps > 0 && stats.captureFps != stats.encodeFps) {
+        StatChip(
+          label = "Захват: ${stats.captureFps} FPS",
+          textColor = TextSecondary,
+          containerColor = ObsidianSurfaceHigh,
+        )
+      }
+      if (stats.encodeFps > 0) {
+        StatChip(
+          label = "Кодер: ${stats.encodeFps} FPS",
+          textColor = TextSecondary,
+          containerColor = ObsidianSurfaceHigh,
+        )
+      }
+      if (stats.decodeFps > 0) {
+        StatChip(
+          label = "Декод: ${stats.decodeFps} FPS",
+          textColor = TextSecondary,
+          containerColor = ObsidianSurfaceHigh,
+        )
+      }
       if (stats.renderedFps > 0) {
         StatChip(
           label = "Рендер: ${stats.renderedFps} FPS",
@@ -344,6 +365,13 @@ fun StreamTelemetryBadges(
         textColor = TextPrimary,
         containerColor = ObsidianSurfaceHigh,
       )
+      if (stats.availableBitrateKbps > 0) {
+        StatChip(
+          label = "Канал: ${formatBitrate(stats.availableBitrateKbps)}",
+          textColor = TextSecondary,
+          containerColor = ObsidianSurfaceHigh,
+        )
+      }
       StatChip(
         label = rttLabel,
         textColor = when {
@@ -370,6 +398,13 @@ fun StreamTelemetryBadges(
         StatChip(
           label = String.format("Кодек: %.1f мс", stats.processingTimeMs),
           textColor = TextSecondary,
+          containerColor = ObsidianSurfaceHigh,
+        )
+      }
+      if (stats.frameSendDelayMs != null) {
+        StatChip(
+          label = String.format("Очередь: %.1f мс", stats.frameSendDelayMs),
+          textColor = if (stats.frameSendDelayMs > 30.0) AmberWarn else TextSecondary,
           containerColor = ObsidianSurfaceHigh,
         )
       }
@@ -451,6 +486,14 @@ fun StreamTelemetryBadges(
         text = "Ограничение кодера: ${stats.qualityLimitationReason}",
         style = MaterialTheme.typography.labelSmall,
         color = AmberWarn,
+      )
+    }
+    if (stats.codecFallbackWarning.isNotBlank()) {
+      Text(
+        text = stats.codecFallbackWarning,
+        style = MaterialTheme.typography.labelSmall,
+        color = CrimsonError,
+        modifier = Modifier.testTag("stream_codec_fallback_warning"),
       )
     }
     if (stats.adaptiveNote.isNotBlank()) {
@@ -771,6 +814,9 @@ fun WebRtcVideoSurface(
         setEnableHardwareScaler(hardwareScalerEnabled)
         disableFpsReduction()
         setMirror(false)
+        // Keep SurfaceView on the dedicated HWC overlay plane to avoid extra GPU alpha blending/tearing
+        setZOrderOnTop(false)
+        setZOrderMediaOverlay(false)
       }
       container = RemoteInputSurfaceContainer(ctx).apply {
         renderer = surfaceRenderer

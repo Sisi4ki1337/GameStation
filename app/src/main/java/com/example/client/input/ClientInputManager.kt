@@ -3,6 +3,8 @@ package com.example.client.input
 import android.content.Context
 import android.hardware.input.InputManager
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
 import android.view.InputDevice
@@ -108,6 +110,17 @@ class ClientInputManager(context: Context) {
   private var lastButtonStateMask: Int = 0
   private var pendingRelDx: Float = 0f
   private var pendingRelDy: Float = 0f
+  private var hasPendingAbsMove: Boolean = false
+  private var pendingAbsXNorm: Float = 0.5f
+  private var pendingAbsYNorm: Float = 0.5f
+  private var pendingAbsDx: Float = 0f
+  private var pendingAbsDy: Float = 0f
+  private val absFlushHandler: Handler? by lazy {
+    runCatching { Handler(Looper.getMainLooper()) }.getOrNull()
+  }
+  private val absFlushRunnable = Runnable {
+    flushPendingAbsMove()
+  }
   private var middleButtonDownForToggle: Boolean = false
   private var hasSystemPointerCapture: Boolean = false
   private var deviceListenerRegistered: Boolean = false
@@ -367,8 +380,17 @@ class ClientInputManager(context: Context) {
         val rawDx: Float
         val rawDy: Float
         if (isRelative) {
-          rawDx = event.x
-          rawDy = event.y
+          var sumDx = 0f
+          var sumDy = 0f
+          val historyCount = event.historySize
+          for (i in 0 until historyCount) {
+            sumDx += event.getHistoricalX(i)
+            sumDy += event.getHistoricalY(i)
+          }
+          sumDx += event.x
+          sumDy += event.y
+          rawDx = sumDx
+          rawDy = sumDy
         } else {
           rawDx = (normX - lastNormX) * viewWidth
           rawDy = (normY - lastNormY) * viewHeight
@@ -592,6 +614,8 @@ class ClientInputManager(context: Context) {
     middleButtonDownForToggle = false
     pendingRelDx = 0f
     pendingRelDy = 0f
+    hasPendingAbsMove = false
+    runCatching { absFlushHandler?.removeCallbacks(absFlushRunnable) }
     val profile = touchMappingProvider().activeProfile()
     val touchUps = touchEvaluator.resetAll(profile)
     tracker.resetAll()
@@ -711,13 +735,55 @@ class ClientInputManager(context: Context) {
     dy: Float,
   ) {
     val now = currentClockMs()
-    if (now - lastMouseMoveSentMs < 8L) return
+    val elapsed = now - lastMouseMoveSentMs
+    if (elapsed < 8L) {
+      pendingAbsXNorm = xNorm
+      pendingAbsYNorm = yNorm
+      pendingAbsDx += dx
+      pendingAbsDy += dy
+      hasPendingAbsMove = true
+      val delayMs = (8L - elapsed).coerceIn(1L, 8L)
+      runCatching {
+        absFlushHandler?.removeCallbacks(absFlushRunnable)
+        absFlushHandler?.postDelayed(absFlushRunnable, delayMs)
+      }
+      return
+    }
+    runCatching { absFlushHandler?.removeCallbacks(absFlushRunnable) }
+    val sendDx = if (hasPendingAbsMove) pendingAbsDx + dx else dx
+    val sendDy = if (hasPendingAbsMove) pendingAbsDy + dy else dy
+    hasPendingAbsMove = false
+    pendingAbsDx = 0f
+    pendingAbsDy = 0f
     lastMouseMoveSentMs = now
     transportDelegate?.sendMouseMove(
       MouseMoveInputDto(
         seq = tracker.nextSequence(),
         xNorm = xNorm,
         yNorm = yNorm,
+        dx = sendDx,
+        dy = sendDy,
+        isRelative = false,
+        pointerCaptureActive = false,
+      ),
+    )
+  }
+
+  internal fun flushPendingAbsMove() {
+    if (!hasPendingAbsMove) return
+    val x = pendingAbsXNorm
+    val y = pendingAbsYNorm
+    val dx = pendingAbsDx
+    val dy = pendingAbsDy
+    hasPendingAbsMove = false
+    pendingAbsDx = 0f
+    pendingAbsDy = 0f
+    lastMouseMoveSentMs = currentClockMs()
+    transportDelegate?.sendMouseMove(
+      MouseMoveInputDto(
+        seq = tracker.nextSequence(),
+        xNorm = x,
+        yNorm = y,
         dx = dx,
         dy = dy,
         isRelative = false,

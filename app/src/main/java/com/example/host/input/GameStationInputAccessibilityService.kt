@@ -100,6 +100,16 @@ class GameStationInputAccessibilityService : AccessibilityService() {
   private val hideCursorRunnable = Runnable {
     cursorOverlay?.visibility = View.GONE
   }
+  private var pendingCursorX: Int = 0
+  private var pendingCursorY: Int = 0
+  private var lastAppliedCursorX: Int = Int.MIN_VALUE
+  private var lastAppliedCursorY: Int = Int.MIN_VALUE
+  private var cursorUpdateScheduled: Boolean = false
+  private var lastCursorHideResetMs: Long = 0L
+  private val cursorUpdateRunnable = Runnable {
+    cursorUpdateScheduled = false
+    applyCursorOverlayLayoutNow(pendingCursorX, pendingCursorY)
+  }
 
   override fun onServiceConnected() {
     super.onServiceConnected()
@@ -125,6 +135,8 @@ class GameStationInputAccessibilityService : AccessibilityService() {
   override fun onDestroy() {
     HostInputServiceBridge.detachService(this)
     mainHandler.removeCallbacks(touchFlushRunnable)
+    mainHandler.removeCallbacks(cursorUpdateRunnable)
+    cursorUpdateScheduled = false
     mainHandler.post { removeCursorOverlay() }
     imeHelper = null
     super.onDestroy()
@@ -665,29 +677,57 @@ class GameStationInputAccessibilityService : AccessibilityService() {
   }
 
   private fun updateCursorOverlayPosition(px: Float, py: Float) {
+    pendingCursorX = px.toInt()
+    pendingCursorY = py.toInt()
+    if (cursorUpdateScheduled) return
+    cursorUpdateScheduled = true
+    mainHandler.postDelayed(cursorUpdateRunnable, CURSOR_LAYOUT_INTERVAL_MS)
+  }
+
+  private fun applyCursorOverlayLayoutNow(targetX: Int, targetY: Int) {
     if (cursorOverlay == null) ensureCursorOverlay()
     val overlay = cursorOverlay ?: return
     val params = cursorParams ?: return
-    params.x = px.toInt()
-    params.y = py.toInt()
-    overlay.visibility = View.VISIBLE
-    runCatching { windowManager?.updateViewLayout(overlay, params) }
-    mainHandler.removeCallbacks(hideCursorRunnable)
-    mainHandler.postDelayed(hideCursorRunnable, 8000L)
+    val wasHidden = overlay.visibility != View.VISIBLE
+    if (wasHidden || params.x != targetX || params.y != targetY ||
+      lastAppliedCursorX != targetX || lastAppliedCursorY != targetY
+    ) {
+      params.x = targetX
+      params.y = targetY
+      lastAppliedCursorX = targetX
+      lastAppliedCursorY = targetY
+      if (wasHidden) overlay.visibility = View.VISIBLE
+      runCatching { windowManager?.updateViewLayout(overlay, params) }
+    }
+    val now = SystemClock.uptimeMillis()
+    if (wasHidden || now - lastCursorHideResetMs >= CURSOR_HIDE_REFRESH_MS) {
+      lastCursorHideResetMs = now
+      mainHandler.removeCallbacks(hideCursorRunnable)
+      mainHandler.postDelayed(hideCursorRunnable, 8000L)
+    }
   }
 
   private fun hideCursorOverlayNow() {
+    mainHandler.removeCallbacks(cursorUpdateRunnable)
+    cursorUpdateScheduled = false
     mainHandler.removeCallbacks(hideCursorRunnable)
     cursorOverlay?.visibility = View.GONE
   }
 
   private fun removeCursorOverlay() {
+    mainHandler.removeCallbacks(cursorUpdateRunnable)
+    cursorUpdateScheduled = false
     mainHandler.removeCallbacks(hideCursorRunnable)
     cursorOverlay?.let { view ->
       runCatching { windowManager?.removeViewImmediate(view) }
     }
     cursorOverlay = null
     cursorParams = null
+  }
+
+  companion object {
+    private const val CURSOR_LAYOUT_INTERVAL_MS = 33L
+    private const val CURSOR_HIDE_REFRESH_MS = 500L
   }
 
   @RequiresApi(Build.VERSION_CODES.TIRAMISU)

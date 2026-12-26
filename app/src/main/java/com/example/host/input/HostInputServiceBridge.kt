@@ -41,6 +41,10 @@ object HostInputServiceBridge {
   @Volatile
   private var serviceRef: WeakReference<GameStationInputAccessibilityService>? = null
 
+  @Volatile
+  private var lastMoveTelemetryMs: Long = 0L
+  private const val MOVE_TELEMETRY_INTERVAL_MS = 120L
+
   fun attachService(service: GameStationInputAccessibilityService) {
     serviceRef = WeakReference(service)
     _status.value = _status.value.copy(
@@ -85,6 +89,9 @@ object HostInputServiceBridge {
       return
     }
     val (cx, cy) = service.handleMouseMove(dto)
+    val now = System.currentTimeMillis()
+    if (now - lastMoveTelemetryMs < MOVE_TELEMETRY_INTERVAL_MS) return
+    lastMoveTelemetryMs = now
     val summary = if (dto.pointerCaptureActive) {
       "Обзор (захват мыши): dx=${dto.dx.toInt()}, dy=${dto.dy.toInt()}"
     } else {

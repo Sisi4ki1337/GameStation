@@ -15,9 +15,12 @@ enum class StreamResolution(
   val label: String,
   val longEdge: Int,
   val shortEdge: Int,
+  val userSelectable: Boolean = true,
 ) {
-  HD_720P(label = "720p", longEdge = 1280, shortEdge = 720),
-  FHD_1080P(label = "1080p", longEdge = 1920, shortEdge = 1080),
+  FWVGA_480P(label = "480p", longEdge = 848, shortEdge = 480, userSelectable = false),
+  QHD_528P(label = "528p", longEdge = 960, shortEdge = 540, userSelectable = false),
+  HD_720P(label = "720p", longEdge = 1280, shortEdge = 720, userSelectable = true),
+  FHD_1080P(label = "1080p", longEdge = 1920, shortEdge = 1080, userSelectable = true),
 }
 
 enum class MouseMode {
@@ -54,15 +57,21 @@ data class StreamConfig(
 
 data class StreamStats(
   val fps: Int = 0,
+  val captureFps: Int = 0,
+  val encodeFps: Int = 0,
+  val decodeFps: Int = 0,
   val renderedFps: Int = 0,
   val bitrateKbps: Int = 0,
   val targetBitrateKbps: Int = 0,
+  val availableBitrateKbps: Int = 0,
   val width: Int = 0,
   val height: Int = 0,
   val codecName: String = "",
   val codecMimeType: String = "",
   val isHardwareCodec: Boolean? = null,
   val codecDetail: String = "",
+  val codecFallbackWarning: String = "",
+  val mediaCodecMaxProfile: String = "",
   val iceState: String = "IDLE",
   val candidateType: String = "",
   val packetsLost: Long = 0L,
@@ -70,6 +79,7 @@ data class StreamStats(
   val rttMs: Long? = null,
   val jitterMs: Double? = null,
   val processingTimeMs: Double? = null,
+  val frameSendDelayMs: Double? = null,
   val jitterBufferDelayMs: Double? = null,
   val framesDropped: Long = 0L,
   val keyFramesCount: Long = 0L,

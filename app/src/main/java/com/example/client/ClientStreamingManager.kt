@@ -71,6 +71,7 @@ class ClientStreamingManager(
   private val pendingRemoteIce = mutableListOf<IceCandidate>()
   private var statsJob: Job? = null
   private var iceRecoveryJob: Job? = null
+  private val wifiLock by lazy { webRtcFactory.createWifiLock("GameStationClientStream") }
 
   private var lastBytesReceived: Long = 0L
   private var lastFramesDecoded: Long = 0L
@@ -126,7 +127,7 @@ class ClientStreamingManager(
     }
 
     val cfg = currentConfig
-    val minKbps = (cfg.bitrateKbps / 3).coerceAtLeast(800)
+    val minKbps = (WebRtcFactoryHolder.computeBitrateBoundsBps(cfg).first / 1000).coerceAtLeast(500)
     val offerSdp = SessionDescription(
       SessionDescription.Type.OFFER,
       WebRtcFactoryHolder.preferH264InSdp(
@@ -224,6 +225,7 @@ class ClientStreamingManager(
   }
 
   fun stopStreaming(nextState: ClientStreamingState = ClientStreamingState.Idle) {
+    wifiLock.release()
     iceRecoveryJob?.cancel()
     iceRecoveryJob = null
     statsJob?.cancel()
@@ -329,6 +331,7 @@ class ClientStreamingManager(
     track.setEnabled(true)
     _remoteVideoTrack.value = track
     _streamingState.value = ClientStreamingState.Streaming
+    wifiLock.acquire()
     if (!isSameTrack || statsJob?.isActive != true) {
       startStatsPolling()
     }
@@ -557,10 +560,16 @@ class ClientStreamingManager(
 
     // Honest classification strictly from reported decoderImplementation
     val hwClass = WebRtcFactoryHolder.classifyCodecImplementation(decoder)
+    val factoryFallback = webRtcFactory.activeDecoderFallbackReason.value
     val resolvedCodec = when {
       decoder.isNotBlank() -> decoder
       codecMime.isNotBlank() -> codecMime
       else -> "Не определён"
+    }
+    val codecFallbackWarning = when {
+      factoryFallback.isNotBlank() -> factoryFallback
+      hwClass == false -> "Внимание: активен программный декодер ($resolvedCodec) — аппаратный H.264 не используется"
+      else -> ""
     }
 
     val effectiveVideoW = if (width > 0) width else lastVideoWidth
@@ -623,8 +632,10 @@ class ClientStreamingManager(
       else -> StreamBottleneck.NONE to if (aspectMismatch) "пропорции видео/экрана различаются" else ""
     }
 
+    val decoderCapsSummary = webRtcFactory.h264Capabilities.decoder?.maxProfileSummary().orEmpty()
     _stats.value = _stats.value.copy(
       fps = fps,
+      decodeFps = fps,
       renderedFps = renderedFps,
       bitrateKbps = kbps,
       width = width,
@@ -633,6 +644,8 @@ class ClientStreamingManager(
       codecMimeType = codecMime,
       isHardwareCodec = hwClass,
       codecDetail = decoder,
+      codecFallbackWarning = codecFallbackWarning,
+      mediaCodecMaxProfile = decoderCapsSummary,
       iceState = pc.iceConnectionState().name,
       candidateType = candidateType,
       packetsLost = packetsLost,

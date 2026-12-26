@@ -1,6 +1,7 @@
 package com.example
 
 import android.app.Application
+import android.net.wifi.WifiManager
 import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
@@ -42,6 +43,8 @@ import com.example.core.network.TouchSlotsBatchDto
 import com.example.core.network.WebSocketClientTransport
 import com.example.core.network.WireEnvelope
 import com.example.core.security.SessionCryptoManager
+import com.example.core.streaming.AndroidStreamingCapabilityInspector
+import com.example.core.streaming.H264CodecCapabilities
 import com.example.core.streaming.WebRtcFactoryHolder
 import com.example.ui.input.TouchMappingCard
 import com.example.ui.role.RoleSelectionScreen
@@ -1163,5 +1166,467 @@ class GameStationRobolectricTest {
     assertTrue(rewritten.contains("b=AS:6000"))
     assertEquals(6000, StreamConfig().bitrateKbps)
     assertEquals(6000, StreamConfig.recommendedBalanced().bitrateKbps)
+  }
+
+  @Test
+  fun `clampToEncoderCapabilities respects weak Android 9 TV H264 encoder limits without capping capable phones`() {
+    val requested = StreamConfig(
+      resolution = StreamResolution.FHD_1080P,
+      fps = 60,
+      bitrateKbps = 8000,
+    )
+    val tvCaps = H264CodecCapabilities(
+      codecName = "OMX.amlogic.avc.encoder",
+      isHardware = true,
+      maxWidth = 1280,
+      maxHeight = 720,
+      maxFpsAt720p = 30,
+      maxFpsAt1080p = 0,
+      maxBitrateKbps = 4000,
+      supportedProfiles = listOf("CB", "B"),
+    )
+    val (clampedTv, noteTv) = WebRtcFactoryHolder.clampToEncoderCapabilities(requested, tvCaps)
+    assertEquals(StreamResolution.HD_720P, clampedTv.resolution)
+    assertEquals(30, clampedTv.fps)
+    assertEquals(4000, clampedTv.bitrateKbps)
+    assertTrue(noteTv.isNotBlank())
+
+    val phoneCaps = H264CodecCapabilities(
+      codecName = "c2.qti.avc.encoder",
+      isHardware = true,
+      maxWidth = 3840,
+      maxHeight = 2160,
+      maxFpsAt720p = 120,
+      maxFpsAt1080p = 60,
+      maxBitrateKbps = 40000,
+      supportedProfiles = listOf("CB", "M", "H"),
+    )
+    val (clampedPhone, notePhone) = WebRtcFactoryHolder.clampToEncoderCapabilities(requested, phoneCaps)
+    assertEquals(requested, clampedPhone)
+    assertTrue(notePhone.isEmpty())
+  }
+
+  @Test
+  fun `evaluateAdaptiveStep uses encode frame budget and available bitrate without premature resolution drops`() {
+    val target = StreamConfig(
+      resolution = StreamResolution.FHD_1080P,
+      fps = 30,
+      bitrateKbps = 6000,
+    )
+
+    // 25ms encode at 30fps is inside 33.3ms frame budget -> must stay healthy and not downgrade
+    val normalDecision = HostStreamingManager.evaluateAdaptiveStep(
+      target = target,
+      current = target,
+      congestionStreak = 3,
+      healthyStreak = 0,
+      rttMs = 15L,
+      jitterMs = 4.0,
+      lossPercent = 0.0,
+      lostDelta = 0L,
+      nackDelta = 0L,
+      pliDelta = 0L,
+      limitationReason = "none",
+      avgEncodeMs = 25.0,
+      avgSendDelayMs = 4.0,
+      availableBitrateKbps = 8000,
+    )
+    assertEquals(target, normalDecision.nextConfig)
+    assertEquals(0, normalDecision.nextCongestionStreak)
+
+    // GCC reports lower available bitrate (3500 kbps) -> steps bitrate down gently first, keeps 1080p30
+    val bwDecision = HostStreamingManager.evaluateAdaptiveStep(
+      target = target,
+      current = target,
+      congestionStreak = 3,
+      healthyStreak = 0,
+      rttMs = 22L,
+      jitterMs = 6.0,
+      lossPercent = 0.5,
+      lostDelta = 0L,
+      nackDelta = 0L,
+      pliDelta = 0L,
+      limitationReason = "bandwidth",
+      avgEncodeMs = 12.0,
+      avgSendDelayMs = 5.0,
+      availableBitrateKbps = 3500,
+    )
+    assertEquals(StreamResolution.FHD_1080P, bwDecision.nextConfig.resolution)
+    assertEquals(30, bwDecision.nextConfig.fps)
+    assertTrue(bwDecision.nextConfig.bitrateKbps in 1800 until target.bitrateKbps)
+
+    // Severe loss (>8%) triggers reaction faster (at streak 2 instead of 4)
+    val severeDecision = HostStreamingManager.evaluateAdaptiveStep(
+      target = target,
+      current = target,
+      congestionStreak = 1,
+      healthyStreak = 0,
+      rttMs = 120L,
+      jitterMs = 35.0,
+      lossPercent = 10.5,
+      lostDelta = 20L,
+      nackDelta = 25L,
+      pliDelta = 3L,
+      limitationReason = "bandwidth",
+      avgEncodeMs = 12.0,
+      avgSendDelayMs = 10.0,
+      availableBitrateKbps = 2500,
+    )
+    assertTrue(severeDecision.nextConfig.bitrateKbps < target.bitrateKbps)
+
+    // Recovery refuses to jump back to 1080p while available bandwidth is below 4500 kbps
+    val lowered = StreamConfig(
+      resolution = StreamResolution.HD_720P,
+      fps = 30,
+      bitrateKbps = 2400,
+    )
+    val holdResDecision = HostStreamingManager.evaluateAdaptiveStep(
+      target = target,
+      current = lowered,
+      congestionStreak = 0,
+      healthyStreak = 7,
+      rttMs = 10L,
+      jitterMs = 2.0,
+      lossPercent = 0.0,
+      lostDelta = 0L,
+      nackDelta = 0L,
+      pliDelta = 0L,
+      limitationReason = "none",
+      avgEncodeMs = 8.0,
+      avgSendDelayMs = 2.0,
+      availableBitrateKbps = 2800,
+    )
+    assertEquals(StreamResolution.HD_720P, holdResDecision.nextConfig.resolution)
+    assertEquals(2688, holdResDecision.nextConfig.bitrateKbps)
+  }
+
+  @Test
+  fun `evaluateAdaptiveStep uses smooth 1080p 720p 528p 480p ladder and aligns intermediate dimensions`() {
+    assertFalse(StreamResolution.QHD_528P.userSelectable)
+    assertFalse(StreamResolution.FWVGA_480P.userSelectable)
+    assertTrue(StreamResolution.HD_720P.userSelectable)
+    assertTrue(StreamResolution.FHD_1080P.userSelectable)
+
+    val dims528 = HostStreamingManager.alignCaptureDimensions(StreamConfig(StreamResolution.QHD_528P), 16f / 9f)
+    assertEquals(960 to 528, dims528)
+    assertEquals(0, dims528.first % 16)
+    assertEquals(0, dims528.second % 16)
+
+    val dims480 = HostStreamingManager.alignCaptureDimensions(StreamConfig(StreamResolution.FWVGA_480P), 16f / 9f)
+    assertEquals(848 to 480, dims480)
+    assertEquals(0, dims480.first % 16)
+    assertEquals(0, dims480.second % 16)
+
+    val target = StreamConfig(resolution = StreamResolution.FHD_1080P, fps = 30, bitrateKbps = 6000)
+
+    // Downgrade ladder at each tier's bitrate floor: 1080p -> 720p -> 528p -> 480p -> stay 480p
+    fun stepDown(current: StreamConfig): StreamConfig = HostStreamingManager.evaluateAdaptiveStep(
+      target = target,
+      current = current,
+      congestionStreak = 3,
+      healthyStreak = 0,
+      rttMs = 130L,
+      jitterMs = 35.0,
+      lossPercent = 5.0,
+      lostDelta = 10L,
+      nackDelta = 22L,
+      pliDelta = 1L,
+      limitationReason = "bandwidth",
+      avgEncodeMs = 12.0,
+      avgSendDelayMs = 10.0,
+      availableBitrateKbps = 800,
+    ).nextConfig
+
+    val d720 = stepDown(StreamConfig(StreamResolution.FHD_1080P, fps = 30, bitrateKbps = 1800))
+    assertEquals(StreamResolution.HD_720P, d720.resolution)
+    val d528 = stepDown(StreamConfig(StreamResolution.HD_720P, fps = 30, bitrateKbps = 1400))
+    assertEquals(StreamResolution.QHD_528P, d528.resolution)
+    val d480 = stepDown(StreamConfig(StreamResolution.QHD_528P, fps = 30, bitrateKbps = 1100))
+    assertEquals(StreamResolution.FWVGA_480P, d480.resolution)
+    val dFloor = stepDown(StreamConfig(StreamResolution.FWVGA_480P, fps = 30, bitrateKbps = 900))
+    assertEquals(StreamResolution.FWVGA_480P, dFloor.resolution)
+
+    // Recovery ladder obeys bandwidth gates: 480p -> 528p (>=1800) -> 720p (>=2600) -> 1080p (>=4500)
+    fun stepUp(current: StreamConfig, availableKbps: Int): StreamConfig = HostStreamingManager.evaluateAdaptiveStep(
+      target = target,
+      current = current,
+      congestionStreak = 0,
+      healthyStreak = 7,
+      rttMs = 10L,
+      jitterMs = 2.0,
+      lossPercent = 0.0,
+      lostDelta = 0L,
+      nackDelta = 0L,
+      pliDelta = 0L,
+      limitationReason = "none",
+      avgEncodeMs = 8.0,
+      avgSendDelayMs = 2.0,
+      availableBitrateKbps = availableKbps,
+    ).nextConfig
+
+    val rHold480 = stepUp(StreamConfig(StreamResolution.FWVGA_480P, fps = 30, bitrateKbps = 1400), availableKbps = 1500)
+    assertEquals(StreamResolution.FWVGA_480P, rHold480.resolution)
+    val rTo528 = stepUp(StreamConfig(StreamResolution.FWVGA_480P, fps = 30, bitrateKbps = 1700), availableKbps = 1800)
+    assertEquals(StreamResolution.QHD_528P, rTo528.resolution)
+    val rHold528 = stepUp(StreamConfig(StreamResolution.QHD_528P, fps = 30, bitrateKbps = 2300), availableKbps = 2500)
+    assertEquals(StreamResolution.QHD_528P, rHold528.resolution)
+    val rTo720 = stepUp(StreamConfig(StreamResolution.QHD_528P, fps = 30, bitrateKbps = 2400), availableKbps = 2600)
+    assertEquals(StreamResolution.HD_720P, rTo720.resolution)
+    val rHold720 = stepUp(StreamConfig(StreamResolution.HD_720P, fps = 30, bitrateKbps = 4000), availableKbps = 4400)
+    assertEquals(StreamResolution.HD_720P, rHold720.resolution)
+    val rTo1080 = stepUp(StreamConfig(StreamResolution.HD_720P, fps = 30, bitrateKbps = 4200), availableKbps = 4500)
+    assertEquals(StreamResolution.FHD_1080P, rTo1080.resolution)
+  }
+
+  @Test
+  fun `computeBitrateBoundsBps avoids rigid one third floor when adaptive quality is enabled`() {
+    val (adaptiveMin1080, adaptiveStart1080, adaptiveMax1080) = HostStreamingManager.computeBitrateBoundsBps(
+      StreamConfig(resolution = StreamResolution.FHD_1080P, bitrateKbps = 12_000, adaptiveQuality = true),
+    )
+    assertEquals(1_500_000, adaptiveMin1080)
+    assertEquals(7_200_000, adaptiveStart1080)
+    assertEquals(12_000_000, adaptiveMax1080)
+
+    val (adaptiveMin480, _, adaptiveMax480) = HostStreamingManager.computeBitrateBoundsBps(
+      StreamConfig(resolution = StreamResolution.FWVGA_480P, bitrateKbps = 1200, adaptiveQuality = true),
+    )
+    assertEquals(500_000, adaptiveMin480)
+    assertEquals(1_200_000, adaptiveMax480)
+
+    val (fixedMin, _, fixedMax) = HostStreamingManager.computeBitrateBoundsBps(
+      StreamConfig(resolution = StreamResolution.FHD_1080P, bitrateKbps = 12_000, adaptiveQuality = false),
+    )
+    assertEquals(8_000_000, fixedMin)
+    assertEquals(12_000_000, fixedMax)
+  }
+
+  @Test
+  fun `client input manager accumulates batched historical relative mouse deltas without inflating absolute moves`() {
+    val app = ApplicationProvider.getApplicationContext<Application>()
+    val manager = ClientInputManager(app)
+    var fakeClockMs = 3_000L
+    manager.setClockForTests { fakeClockMs }
+
+    val sentMoves = mutableListOf<MouseMoveInputDto>()
+    manager.transportDelegate = object : ClientInputManager.TransportDelegate {
+      override fun sendMouseMove(dto: MouseMoveInputDto) {
+        sentMoves.add(dto)
+      }
+      override fun sendMouseButton(dto: MouseButtonInputDto) = Unit
+      override fun sendMouseScroll(dto: MouseScrollInputDto) = Unit
+      override fun sendKey(dto: KeyInputDto) = Unit
+      override fun sendStateSync(dto: InputStateSyncDto) = Unit
+      override fun sendInputReset(dto: InputResetDto) = Unit
+    }
+
+    val props = arrayOf(
+      MotionEvent.PointerProperties().apply {
+        id = 0
+        toolType = MotionEvent.TOOL_TYPE_MOUSE
+      },
+    )
+    val relEvent = MotionEvent.obtain(
+      fakeClockMs,
+      fakeClockMs,
+      MotionEvent.ACTION_MOVE,
+      1,
+      props,
+      arrayOf(MotionEvent.PointerCoords().apply { x = 4f; y = -2f }),
+      0,
+      0,
+      1f,
+      1f,
+      0,
+      0,
+      InputDevice.SOURCE_MOUSE_RELATIVE,
+      0,
+    )
+    relEvent.addBatch(fakeClockMs + 2L, arrayOf(MotionEvent.PointerCoords().apply { x = 6f; y = 3f }), 0)
+    relEvent.addBatch(fakeClockMs + 4L, arrayOf(MotionEvent.PointerCoords().apply { x = 10f; y = -5f }), 0)
+    try {
+      assertEquals(2, relEvent.historySize)
+      assertTrue(manager.handleMotionEvent(relEvent, 1280, 720))
+    } finally {
+      relEvent.recycle()
+    }
+    assertEquals(1, sentMoves.size)
+    assertTrue(sentMoves.single().isRelative)
+    assertEquals(20f, sentMoves.single().dx, 0.001f)
+    assertEquals(-4f, sentMoves.single().dy, 0.001f)
+
+    // Absolute cursor move with history must still emit net displacement from lastNorm (0.5, 0.5) to final (0.75, 0.5)
+    fakeClockMs = 3_050L
+    val absEvent = MotionEvent.obtain(
+      fakeClockMs,
+      fakeClockMs,
+      MotionEvent.ACTION_HOVER_MOVE,
+      1,
+      props,
+      arrayOf(MotionEvent.PointerCoords().apply { x = 700f; y = 360f }),
+      0,
+      0,
+      1f,
+      1f,
+      0,
+      0,
+      InputDevice.SOURCE_MOUSE,
+      0,
+    )
+    absEvent.addBatch(fakeClockMs + 2L, arrayOf(MotionEvent.PointerCoords().apply { x = 800f; y = 360f }), 0)
+    absEvent.addBatch(fakeClockMs + 4L, arrayOf(MotionEvent.PointerCoords().apply { x = 960f; y = 360f }), 0)
+    try {
+      assertTrue(manager.handleMotionEvent(absEvent, 1280, 720))
+    } finally {
+      absEvent.recycle()
+    }
+    // Absolute cursor move with history must emit net displacement from updated lastNorm (660, 356) to final (960, 360)
+    assertEquals(2, sentMoves.size)
+    assertFalse(sentMoves.last().isRelative)
+    assertEquals(0.75f, sentMoves.last().xNorm, 0.001f)
+    assertEquals(300f, sentMoves.last().dx, 0.5f)
+    assertEquals(4f, sentMoves.last().dy, 0.5f)
+  }
+
+  @Test
+  fun `classifyCodecImplementation recognizes HiSilicon hardware codecs and preferredWifiLockMode matches SDK`() {
+    assertEquals(true, WebRtcFactoryHolder.classifyCodecImplementation("OMX.hisi.video.encoder.avc"))
+    assertEquals(true, WebRtcFactoryHolder.classifyCodecImplementation("OMX.hisilicon.video.decoder.avc"))
+    assertEquals(true, WebRtcFactoryHolder.classifyCodecImplementation("c2.hisi.avc.encoder"))
+    assertEquals(true, WebRtcFactoryHolder.classifyCodecImplementation("c2.hisilicon.avc.decoder"))
+
+    @Suppress("DEPRECATION")
+    assertEquals(WifiManager.WIFI_MODE_FULL_HIGH_PERF, WebRtcFactoryHolder.preferredWifiLockMode(28))
+    assertEquals(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, WebRtcFactoryHolder.preferredWifiLockMode(29))
+    assertEquals(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, WebRtcFactoryHolder.preferredWifiLockMode(36))
+  }
+
+  @Test
+  fun `api28 tv encoder allowlist physical display anti-upscale clamp and start bitrate guard`() {
+    assertTrue(AndroidStreamingCapabilityInspector.isAcceptedByWebRtcHwEncoderOnApi28("OMX.qcom.video.encoder.avc"))
+    assertTrue(AndroidStreamingCapabilityInspector.isAcceptedByWebRtcHwEncoderOnApi28("OMX.Exynos.AVC.Encoder"))
+    assertFalse(AndroidStreamingCapabilityInspector.isAcceptedByWebRtcHwEncoderOnApi28("OMX.hisi.video.encoder.avc"))
+    assertFalse(AndroidStreamingCapabilityInspector.isAcceptedByWebRtcHwEncoderOnApi28("OMX.hisilicon.video.encoder.avc"))
+    assertFalse(AndroidStreamingCapabilityInspector.isAcceptedByWebRtcHwEncoderOnApi28("OMX.amlogic.avc.encoder"))
+
+    // 720p TV panel must never upscale 720p -> 1080p even if MediaCodec advertises 1080p support
+    val capableCaps = H264CodecCapabilities(
+      codecName = "OMX.hisi.video.encoder.avc",
+      isHardware = true,
+      maxWidth = 1920,
+      maxHeight = 1080,
+      maxFpsAt720p = 30,
+      maxFpsAt1080p = 30,
+      maxBitrateKbps = 20_000,
+      supportedProfiles = listOf("CB", "B", "M"),
+      supportsSurfaceInput = true,
+    )
+    val (clampedTv, noteTv) = WebRtcFactoryHolder.clampToEncoderCapabilities(
+      requested = StreamConfig(resolution = StreamResolution.FHD_1080P, fps = 30, bitrateKbps = 6000),
+      caps = capableCaps,
+      physicalLongEdge = 1280,
+      physicalShortEdge = 720,
+    )
+    assertEquals(StreamResolution.HD_720P, clampedTv.resolution)
+    assertTrue(noteTv.contains("1280×720"))
+
+    // 1080p phone panel stays 1080p
+    val (clampedPhone, notePhone) = WebRtcFactoryHolder.clampToEncoderCapabilities(
+      requested = StreamConfig(resolution = StreamResolution.FHD_1080P, fps = 30, bitrateKbps = 6000),
+      caps = capableCaps,
+      physicalLongEdge = 2400,
+      physicalShortEdge = 1080,
+    )
+    assertEquals(StreamResolution.FHD_1080P, clampedPhone.resolution)
+    assertTrue(notePhone.isEmpty())
+
+    // Low-latency SDP start bitrate is 60% of target to avoid initial burst overflow on Wi-Fi
+    val sdp = listOf(
+      "v=0",
+      "m=video 9 UDP/TLS/RTP/SAVPF 96",
+      "c=IN IP4 0.0.0.0",
+      "a=rtpmap:96 H264/90000",
+      "a=fmtp:96 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f",
+    ).joinToString("\r\n")
+    val tuned = WebRtcFactoryHolder.preferH264InSdp(
+      sdp = sdp,
+      targetBitrateKbps = 6000,
+      minBitrateKbps = 900,
+      lowLatencyMode = true,
+    )
+    assertTrue(tuned.contains("x-google-min-bitrate=900"))
+    assertTrue(tuned.contains("x-google-start-bitrate=3600"))
+    assertTrue(tuned.contains("x-google-max-bitrate=6000"))
+
+    // 34 ms encode at 30 FPS exceeds 33.3 * 0.98 budget and triggers downgrade after streak
+    val target30 = StreamConfig(StreamResolution.HD_720P, fps = 30, bitrateKbps = 4000)
+    val overload = HostStreamingManager.evaluateAdaptiveStep(
+      target = target30,
+      current = target30,
+      congestionStreak = 3,
+      healthyStreak = 0,
+      rttMs = 15L,
+      jitterMs = 3.0,
+      lossPercent = 0.0,
+      lostDelta = 0L,
+      nackDelta = 0L,
+      pliDelta = 0L,
+      limitationReason = "none",
+      avgEncodeMs = 34.0,
+      avgSendDelayMs = 4.0,
+      availableBitrateKbps = 8000,
+    )
+    assertTrue(overload.nextConfig.bitrateKbps < target30.bitrateKbps)
+  }
+
+  @Test
+  fun `absolute cursor trailing edge flush preserves final resting position inside throttle window`() {
+    val app = ApplicationProvider.getApplicationContext<Application>()
+    val manager = ClientInputManager(app)
+    var fakeClockMs = 4_000L
+    manager.setClockForTests { fakeClockMs }
+
+    val sentMoves = mutableListOf<MouseMoveInputDto>()
+    manager.transportDelegate = object : ClientInputManager.TransportDelegate {
+      override fun sendMouseMove(dto: MouseMoveInputDto) {
+        sentMoves.add(dto)
+      }
+      override fun sendMouseButton(dto: MouseButtonInputDto) = Unit
+      override fun sendMouseScroll(dto: MouseScrollInputDto) = Unit
+      override fun sendKey(dto: KeyInputDto) = Unit
+      override fun sendStateSync(dto: InputStateSyncDto) = Unit
+      override fun sendInputReset(dto: InputResetDto) = Unit
+    }
+
+    val props = arrayOf(
+      MotionEvent.PointerProperties().apply {
+        id = 0
+        toolType = MotionEvent.TOOL_TYPE_MOUSE
+      },
+    )
+    fun hover(x: Float, y: Float): MotionEvent = MotionEvent.obtain(
+      fakeClockMs, fakeClockMs, MotionEvent.ACTION_HOVER_MOVE, 1, props,
+      arrayOf(MotionEvent.PointerCoords().apply { this.x = x; this.y = y }),
+      0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_MOUSE, 0,
+    )
+
+    val e1 = hover(640f, 360f)
+    assertTrue(manager.handleMotionEvent(e1, 1280, 720))
+    e1.recycle()
+    assertEquals(1, sentMoves.size)
+
+    // Move again only 2ms later (throttled) -> must be buffered and emitted on flush
+    fakeClockMs = 4_002L
+    val e2 = hover(960f, 180f)
+    assertTrue(manager.handleMotionEvent(e2, 1280, 720))
+    e2.recycle()
+    assertEquals(1, sentMoves.size)
+
+    fakeClockMs = 4_010L
+    manager.flushPendingAbsMove()
+    assertEquals(2, sentMoves.size)
+    assertEquals(0.75f, sentMoves.last().xNorm, 0.001f)
+    assertEquals(0.25f, sentMoves.last().yNorm, 0.001f)
+    assertEquals(320f, sentMoves.last().dx, 0.5f)
+    assertEquals(-180f, sentMoves.last().dy, 0.5f)
   }
 }
