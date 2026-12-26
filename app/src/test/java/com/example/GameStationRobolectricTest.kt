@@ -21,9 +21,11 @@ import com.example.core.input.TouchMappingDefaults
 import com.example.core.input.TouchMappingEvaluator
 import com.example.core.input.TouchMappingLibrary
 import com.example.core.model.DeviceRole
+import com.example.core.model.MouseMode
 import com.example.core.model.StreamConfig
 import com.example.core.model.StreamResolution
 import com.example.core.model.StreamStats
+import com.example.host.HostStreamingManager
 import com.example.core.network.EncryptedEnvelope
 import com.example.core.network.GameStationProtocol
 import com.example.core.network.InputResetDto
@@ -581,16 +583,193 @@ class GameStationRobolectricTest {
     assertTrue(manager.handleMotionEvent(middleUp2, 1000, 500))
     middleUp2.recycle()
 
-    // System capture loss and focus loss emergency releases
+    // System capture race: false BEFORE OS granted capture must NOT kill logical capture (Android 16 fix)
     manager.setPointerCaptureEnabled(true)
     assertTrue(manager.pointerCaptureEnabled.value)
     manager.onSystemPointerCaptureChanged(false)
+    assertTrue(manager.pointerCaptureEnabled.value)
+
+    // Once OS actually grants capture, revoking it MUST disable logical capture
+    manager.onSystemPointerCaptureChanged(true)
+    assertTrue(manager.systemPointerCaptureActive.value)
+    manager.onSystemPointerCaptureChanged(false)
+    assertFalse(manager.systemPointerCaptureActive.value)
     assertFalse(manager.pointerCaptureEnabled.value)
 
     manager.setPointerCaptureEnabled(true)
     manager.onWindowFocusLost()
     assertFalse(manager.pointerCaptureEnabled.value)
     assertTrue(sentResets.isNotEmpty())
+  }
+
+  @Test
+  fun `middle click latch never gets stuck after ACTION_MOVE zero mask or ACTION_BUTTON_PRESS`() {
+    val app = ApplicationProvider.getApplicationContext<Application>()
+    val manager = ClientInputManager(app)
+    val fakeClockMs = 2_000L
+    manager.setClockForTests { fakeClockMs }
+
+    val sentButtons = mutableListOf<MouseButtonInputDto>()
+    manager.transportDelegate = object : ClientInputManager.TransportDelegate {
+      override fun sendMouseMove(dto: MouseMoveInputDto) = Unit
+      override fun sendMouseButton(dto: MouseButtonInputDto) {
+        sentButtons.add(dto)
+      }
+      override fun sendMouseScroll(dto: MouseScrollInputDto) = Unit
+      override fun sendKey(dto: KeyInputDto) = Unit
+      override fun sendStateSync(dto: InputStateSyncDto) = Unit
+      override fun sendInputReset(dto: InputResetDto) = Unit
+    }
+
+    fun mouseEvent(action: Int, buttonState: Int, actionButton: Int = 0): MotionEvent {
+      val props = arrayOf(MotionEvent.PointerProperties().apply {
+        id = 0
+        toolType = MotionEvent.TOOL_TYPE_MOUSE
+      })
+      val coords = arrayOf(MotionEvent.PointerCoords().apply {
+        x = 120f
+        y = 120f
+      })
+      val event = MotionEvent.obtain(
+        fakeClockMs, fakeClockMs, action, 1, props, coords, 0, buttonState, 1f, 1f, 0, 0,
+        InputDevice.SOURCE_MOUSE, 0,
+      )
+      if (actionButton != 0) {
+        // Robolectric supports setActionButton via MotionEvent shadow / hidden method
+        runCatching {
+          MotionEvent::class.java.getMethod("setActionButton", Int::class.javaPrimitiveType)
+            .invoke(event, actionButton)
+        }
+      }
+      return event
+    }
+
+    // Sequence 1: ACTION_DOWN(TERTIARY) -> ACTION_MOVE(0) -> ACTION_UP(0)
+    val down1 = mouseEvent(MotionEvent.ACTION_DOWN, MotionEvent.BUTTON_TERTIARY)
+    assertTrue(manager.handleMotionEvent(down1, 1280, 720))
+    down1.recycle()
+    assertTrue(manager.pointerCaptureEnabled.value)
+
+    val moveZero = mouseEvent(MotionEvent.ACTION_MOVE, 0)
+    assertTrue(manager.handleMotionEvent(moveZero, 1280, 720))
+    moveZero.recycle()
+
+    val upZero = mouseEvent(MotionEvent.ACTION_UP, 0)
+    assertTrue(manager.handleMotionEvent(upZero, 1280, 720))
+    upZero.recycle()
+    assertFalse("MIDDLE must never be forwarded", sentButtons.any { it.button == MouseButtons.MIDDLE })
+    assertFalse("Fake LEFT UP must not be sent after middle click", sentButtons.any { it.button == MouseButtons.LEFT })
+
+    // Sequence 2: Next middle click must STILL work (latch was cleared!)
+    val press2 = mouseEvent(MotionEvent.ACTION_BUTTON_PRESS, MotionEvent.BUTTON_TERTIARY, MotionEvent.BUTTON_TERTIARY)
+    assertTrue(manager.handleMotionEvent(press2, 1280, 720))
+    press2.recycle()
+    assertFalse("Second middle click should toggle capture OFF", manager.pointerCaptureEnabled.value)
+
+    val release2 = mouseEvent(MotionEvent.ACTION_BUTTON_RELEASE, 0, MotionEvent.BUTTON_TERTIARY)
+    assertTrue(manager.handleMotionEvent(release2, 1280, 720))
+    release2.recycle()
+
+    // Sequence 3: Third click toggles ON again
+    val down3 = mouseEvent(MotionEvent.ACTION_DOWN, MotionEvent.BUTTON_TERTIARY)
+    assertTrue(manager.handleMotionEvent(down3, 1280, 720))
+    down3.recycle()
+    assertTrue(manager.pointerCaptureEnabled.value)
+    assertFalse(sentButtons.any { it.button == MouseButtons.MIDDLE })
+  }
+
+  @Test
+  fun `crosshair mode drives camera touch deltas with independent XY sensitivity and releases on switch`() {
+    val app = ApplicationProvider.getApplicationContext<Application>()
+    val manager = ClientInputManager(app)
+    var fakeClockMs = 5_000L
+    manager.setClockForTests { fakeClockMs }
+
+    // Even when touchMapping library is disabled and cameraLook is disabled, CROSSHAIR must drive camera
+    val disabledProfile = TouchMappingDefaults.actionRpgProfile()
+    assertFalse(disabledProfile.cameraLook.enabled)
+    manager.touchMappingProvider = { TouchMappingLibrary(enabled = false, profiles = listOf(disabledProfile), activeProfileId = disabledProfile.id) }
+
+    val sentBatches = mutableListOf<TouchSlotsBatchDto>()
+    val sentMoves = mutableListOf<MouseMoveInputDto>()
+    manager.transportDelegate = object : ClientInputManager.TransportDelegate {
+      override fun sendMouseMove(dto: MouseMoveInputDto) { sentMoves.add(dto) }
+      override fun sendMouseButton(dto: MouseButtonInputDto) = Unit
+      override fun sendMouseScroll(dto: MouseScrollInputDto) = Unit
+      override fun sendKey(dto: KeyInputDto) = Unit
+      override fun sendStateSync(dto: InputStateSyncDto) = Unit
+      override fun sendInputReset(dto: InputResetDto) = Unit
+      override fun sendTouchSlots(dto: TouchSlotsBatchDto) { sentBatches.add(dto) }
+    }
+
+    manager.setAimSensitivity(sensX = 2.0f, sensY = 0.5f)
+    manager.setMouseMode(MouseMode.CROSSHAIR)
+    assertEquals(MouseMode.CROSSHAIR, manager.mouseMode.value)
+
+    fun relMove(dx: Float, dy: Float): MotionEvent {
+      val props = arrayOf(MotionEvent.PointerProperties().apply {
+        id = 0
+        toolType = MotionEvent.TOOL_TYPE_MOUSE
+      })
+      val coords = arrayOf(MotionEvent.PointerCoords().apply {
+        x = dx
+        y = dy
+      })
+      return MotionEvent.obtain(
+        fakeClockMs, fakeClockMs, MotionEvent.ACTION_MOVE, 1, props, coords, 0, 0, 1f, 1f, 0, 0,
+        InputDevice.SOURCE_MOUSE_RELATIVE, 0,
+      )
+    }
+
+    fakeClockMs = 5_020L
+    val m1 = relMove(10f, 20f)
+    assertTrue(manager.handleMotionEvent(m1, 1280, 720))
+    m1.recycle()
+
+    assertTrue("Crosshair mode should not emit clamped cursor moves", sentMoves.isEmpty())
+    assertEquals(1, sentBatches.size)
+    assertTrue(sentBatches.last().hideCursor)
+    val camSlot = sentBatches.last().slots.single()
+    assertTrue(camSlot.isCamera)
+    assertEquals(TouchMappingEvaluator.PHASE_DOWN, camSlot.phase)
+    assertEquals(20f, camSlot.dx, 0.001f) // 10 * 2.0
+    assertEquals(10f, camSlot.dy, 0.001f) // 20 * 0.5
+
+    // Second move continues with PHASE_MOVE
+    fakeClockMs = 5_040L
+    val m2 = relMove(-5f, -10f)
+    assertTrue(manager.handleMotionEvent(m2, 1280, 720))
+    m2.recycle()
+    assertEquals(TouchMappingEvaluator.PHASE_MOVE, sentBatches.last().slots.single().phase)
+    assertEquals(-10f, sentBatches.last().slots.single().dx, 0.001f)
+    assertEquals(-5f, sentBatches.last().slots.single().dy, 0.001f)
+
+    // Switching back to CURSOR lifts the camera finger (PHASE_UP)
+    manager.setMouseMode(MouseMode.CURSOR)
+    assertEquals(TouchMappingEvaluator.PHASE_UP, sentBatches.last().slots.single().phase)
+  }
+
+  @Test
+  fun `capture dimensions align to 16 pixel macroblocks for hardware H264 stability`() {
+    val hd16x9 = HostStreamingManager.alignCaptureDimensions(StreamConfig(StreamResolution.HD_720P), 16f / 9f)
+    assertEquals(1280, hd16x9.first)
+    assertEquals(720, hd16x9.second)
+    assertEquals(0, hd16x9.first % 16)
+    assertEquals(0, hd16x9.second % 16)
+
+    val fhd16x9 = HostStreamingManager.alignCaptureDimensions(StreamConfig(StreamResolution.FHD_1080P), 16f / 9f)
+    assertEquals(0, fhd16x9.first % 16)
+    assertEquals(0, fhd16x9.second % 16)
+    assertEquals(1920, fhd16x9.first)
+    assertEquals(1072, fhd16x9.second)
+
+    val phone20x9 = HostStreamingManager.alignCaptureDimensions(StreamConfig(StreamResolution.HD_720P), 20f / 9f)
+    assertEquals(0, phone20x9.first % 16)
+    assertEquals(0, phone20x9.second % 16)
+
+    val portrait = HostStreamingManager.alignCaptureDimensions(StreamConfig(StreamResolution.FHD_1080P), 9f / 20f)
+    assertEquals(0, portrait.first % 16)
+    assertEquals(0, portrait.second % 16)
   }
 
   @Test
@@ -799,6 +978,63 @@ class GameStationRobolectricTest {
       composeTestRule.onNodeWithTag("fullscreen_release_mouse_button").assertIsDisplayed()
       composeTestRule.onNodeWithTag("fullscreen_release_mouse_button").performClick()
       assertFalse(captured)
+    } finally {
+      eglBase.release()
+    }
+  }
+
+  @Test
+  fun `floating control panel works when telemetry hud is hidden and toggles crosshair and capture`() {
+    var captured by mutableStateOf(false)
+    var mouseMode by mutableStateOf(MouseMode.CURSOR)
+    var exited = false
+    var hwScaler by mutableStateOf(true)
+    val eglBase = EglBase.create()
+    try {
+      composeTestRule.setContent {
+        GameStationTheme {
+          FullscreenStreamOverlay(
+            videoTrack = null,
+            eglContext = eglBase.eglBaseContext,
+            stats = StreamStats(fps = 30, renderedFps = 30),
+            statusText = "Видеопоток активен",
+            pointerCaptureEnabled = captured,
+            mouseMode = mouseMode,
+            hardwareScalerEnabled = hwScaler,
+            onTogglePointerCapture = { captured = it },
+            onToggleMouseMode = {
+              mouseMode = if (mouseMode == MouseMode.CURSOR) MouseMode.CROSSHAIR else MouseMode.CURSOR
+            },
+            onToggleHardwareScaler = { hwScaler = it },
+            onExitFullscreen = { exited = true },
+            onStopStream = {},
+          )
+        }
+      }
+
+      composeTestRule.waitForIdle()
+      // Hide HUD telemetry bar first; floating panel must remain accessible
+      composeTestRule.onNodeWithTag("fullscreen_hide_hud_button").performClick()
+      composeTestRule.onNodeWithTag("floating_panel_toggle").assertIsDisplayed().performClick()
+
+      // Toggle mouse capture & crosshair mode via floating panel
+      composeTestRule.onNodeWithTag("floating_toggle_pointer_capture").assertIsDisplayed().performClick()
+      assertTrue(captured)
+
+      composeTestRule.onNodeWithTag("floating_toggle_mouse_mode").assertIsDisplayed().performClick()
+      assertEquals(MouseMode.CROSSHAIR, mouseMode)
+      composeTestRule.onNodeWithTag("crosshair_overlay").assertIsDisplayed()
+
+      // Open inline control settings -> X/Y sensitivity sliders + HW/GPU scaler toggle
+      composeTestRule.onNodeWithTag("floating_open_control_settings").performScrollTo().assertIsDisplayed().performClick()
+      composeTestRule.onNodeWithTag("floating_sens_x_slider").performScrollTo().assertIsDisplayed()
+      composeTestRule.onNodeWithTag("floating_sens_y_slider").performScrollTo().assertIsDisplayed()
+      composeTestRule.onNodeWithTag("floating_hw_scaler_toggle").performScrollTo().assertIsDisplayed().performClick()
+      assertFalse(hwScaler)
+
+      // Return to GameStation menu button
+      composeTestRule.onNodeWithTag("floating_return_menu").performScrollTo().assertIsDisplayed().performClick()
+      assertTrue(exited)
     } finally {
       eglBase.release()
     }

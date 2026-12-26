@@ -27,6 +27,8 @@ data class CameraLookConfig(
   val anchorY: Float = 0.45f,
   val radiusNorm: Float = 0.16f,
   val sensitivity: Float = 1.15f,
+  val sensitivityX: Float = sensitivity,
+  val sensitivityY: Float = sensitivity,
   val invertY: Boolean = false,
 )
 

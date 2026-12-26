@@ -19,6 +19,7 @@ import com.example.core.model.HostAppInfo
 import com.example.core.model.InputDeviceStatus
 import com.example.core.model.LaunchFeedback
 import com.example.core.model.ModuleReadiness
+import com.example.core.model.MouseMode
 import com.example.core.model.RemoteHostInputStatus
 import com.example.core.model.StreamConfig
 import com.example.core.model.StreamResolution
@@ -53,16 +54,21 @@ data class ClientUiState(
   val categoryFilter: AppCategoryFilter = AppCategoryFilter.ALL,
   val launchFeedback: LaunchFeedback? = null,
   val activeTab: ClientWorkspaceTab = ClientWorkspaceTab.STREAM,
-  val streamConfig: StreamConfig = StreamConfig(),
+  val streamConfig: StreamConfig = StreamConfig.recommendedBalanced(),
   val streamingState: ClientStreamingState = ClientStreamingState.Idle,
   val streamStats: StreamStats = StreamStats(),
   val remoteVideoTrack: VideoTrack? = null,
   val isFullscreen: Boolean = false,
+  val hardwareScalerEnabled: Boolean = true,
   val inputDeviceStatus: InputDeviceStatus = InputDeviceStatus(),
   val remoteHostInputStatus: RemoteHostInputStatus = RemoteHostInputStatus(),
   val inputForwardingEnabled: Boolean = true,
   val pointerCaptureEnabled: Boolean = false,
+  val systemPointerCaptureActive: Boolean = false,
   val pointerCaptureNotice: String? = null,
+  val mouseMode: MouseMode = MouseMode.CURSOR,
+  val aimSensitivityX: Float = 1.2f,
+  val aimSensitivityY: Float = 1.2f,
   val heldInputsCount: Int = 0,
   val activeTouchSlotsCount: Int = 0,
   val touchMappingLibrary: TouchMappingLibrary = TouchMappingLibrary(),
@@ -88,10 +94,21 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
   private val categoryFilter = MutableStateFlow(AppCategoryFilter.ALL)
   private val deviceProfile = MutableStateFlow(DeviceProfileProvider.getDeviceProfile(application))
   private val activeTab = MutableStateFlow(ClientWorkspaceTab.STREAM)
-  private val streamConfig = MutableStateFlow(StreamConfig())
+  private val streamConfig = MutableStateFlow(StreamConfig.recommendedBalanced())
   private val isFullscreen = MutableStateFlow(false)
+  private val hardwareScalerEnabled = MutableStateFlow(true)
   private val isTouchMappingEditorOpen = MutableStateFlow(false)
   private val compatReport = AndroidCompatibilityChecker.inspect()
+
+  private val mouseBundleFlow = combine(
+    inputManager.mouseMode,
+    inputManager.aimSensitivityX,
+    inputManager.aimSensitivityY,
+    inputManager.systemPointerCaptureActive,
+    hardwareScalerEnabled,
+  ) { mode, sensX, sensY, sysCapture, hwScaler ->
+    MouseUiBundle(mode, sensX, sensY, sysCapture, hwScaler)
+  }
 
   private val inputFlow = combine(
     combine(
@@ -103,23 +120,49 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
     ) { devStatus, hostStatus, forwarding, pointerCapture, heldCount ->
       InputCoreBundle(devStatus, hostStatus, forwarding, pointerCapture, heldCount)
     },
-    inputManager.pointerCaptureNotice,
-    inputManager.activeTouchSlotsCount,
-    touchMappingStore.library,
-    isTouchMappingEditorOpen,
-  ) { core, notice, activeSlots, library, editorOpen ->
+    combine(
+      inputManager.pointerCaptureNotice,
+      inputManager.activeTouchSlotsCount,
+      touchMappingStore.library,
+      isTouchMappingEditorOpen,
+      mouseBundleFlow,
+    ) { notice, activeSlots, library, editorOpen, mouseBundle ->
+      InputExtraBundle(notice, activeSlots, library, editorOpen, mouseBundle)
+    },
+  ) { core, extra ->
     InputUiBundle(
       deviceStatus = core.deviceStatus,
       remoteHostStatus = core.remoteHostStatus,
       forwardingEnabled = core.forwardingEnabled,
       pointerCaptureEnabled = core.pointerCaptureEnabled,
-      pointerCaptureNotice = notice,
+      systemPointerCaptureActive = extra.mouseBundle.systemPointerCaptureActive,
+      pointerCaptureNotice = extra.notice,
+      mouseMode = extra.mouseBundle.mouseMode,
+      aimSensitivityX = extra.mouseBundle.aimSensitivityX,
+      aimSensitivityY = extra.mouseBundle.aimSensitivityY,
+      hardwareScalerEnabled = extra.mouseBundle.hardwareScalerEnabled,
       heldCount = core.heldCount,
-      activeTouchSlotsCount = activeSlots,
-      touchMappingLibrary = library,
-      isTouchMappingEditorOpen = editorOpen,
+      activeTouchSlotsCount = extra.activeSlots,
+      touchMappingLibrary = extra.library,
+      isTouchMappingEditorOpen = extra.editorOpen,
     )
   }
+
+  private data class MouseUiBundle(
+    val mouseMode: MouseMode,
+    val aimSensitivityX: Float,
+    val aimSensitivityY: Float,
+    val systemPointerCaptureActive: Boolean,
+    val hardwareScalerEnabled: Boolean,
+  )
+
+  private data class InputExtraBundle(
+    val notice: String?,
+    val activeSlots: Int,
+    val library: TouchMappingLibrary,
+    val editorOpen: Boolean,
+    val mouseBundle: MouseUiBundle,
+  )
 
   private data class InputCoreBundle(
     val deviceStatus: InputDeviceStatus,
@@ -134,7 +177,12 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
     val remoteHostStatus: RemoteHostInputStatus,
     val forwardingEnabled: Boolean,
     val pointerCaptureEnabled: Boolean,
+    val systemPointerCaptureActive: Boolean,
     val pointerCaptureNotice: String?,
+    val mouseMode: MouseMode,
+    val aimSensitivityX: Float,
+    val aimSensitivityY: Float,
+    val hardwareScalerEnabled: Boolean,
     val heldCount: Int,
     val activeTouchSlotsCount: Int,
     val touchMappingLibrary: TouchMappingLibrary,
@@ -257,11 +305,16 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
       streamStats = stats,
       remoteVideoTrack = videoTrack,
       isFullscreen = fullscreen && isConnected,
+      hardwareScalerEnabled = inputUi.hardwareScalerEnabled,
       inputDeviceStatus = inputUi.deviceStatus,
       remoteHostInputStatus = inputUi.remoteHostStatus,
       inputForwardingEnabled = inputUi.forwardingEnabled,
       pointerCaptureEnabled = inputUi.pointerCaptureEnabled,
+      systemPointerCaptureActive = inputUi.systemPointerCaptureActive,
       pointerCaptureNotice = inputUi.pointerCaptureNotice,
+      mouseMode = inputUi.mouseMode,
+      aimSensitivityX = inputUi.aimSensitivityX,
+      aimSensitivityY = inputUi.aimSensitivityY,
       heldInputsCount = inputUi.heldCount,
       activeTouchSlotsCount = inputUi.activeTouchSlotsCount,
       touchMappingLibrary = inputUi.touchMappingLibrary,
@@ -280,6 +333,8 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
 
   init {
     inputManager.startDeviceMonitoring()
+    val cam = touchMappingStore.library.value.activeProfile().cameraLook
+    inputManager.setAimSensitivity(cam.sensitivityX, cam.sensitivityY)
   }
 
   fun startDiscovery() {
@@ -392,6 +447,41 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
     inputManager.setPointerCaptureEnabled(enabled)
   }
 
+  fun setMouseMode(mode: MouseMode) {
+    inputManager.setMouseMode(mode)
+  }
+
+  fun toggleMouseMode() {
+    inputManager.toggleMouseMode()
+  }
+
+  fun setAimSensitivity(sensX: Float, sensY: Float) {
+    inputManager.setAimSensitivity(sensX, sensY)
+    val active = touchMappingStore.library.value.activeProfile()
+    val avg = ((sensX + sensY) / 2f).coerceIn(0.15f, 4.0f)
+    touchMappingStore.saveProfile(
+      active.copy(
+        cameraLook = active.cameraLook.copy(
+          sensitivity = avg,
+          sensitivityX = sensX.coerceIn(0.15f, 4.0f),
+          sensitivityY = sensY.coerceIn(0.15f, 4.0f),
+        ),
+      ),
+    )
+  }
+
+  fun updateHardwareScalerEnabled(enabled: Boolean) {
+    hardwareScalerEnabled.value = enabled
+  }
+
+  fun onVideoFrameDelivered() {
+    streamingManager.onVideoFrameDelivered()
+  }
+
+  fun onRenderResolutionChanged(videoWidth: Int, videoHeight: Int, viewWidth: Int, viewHeight: Int) {
+    streamingManager.onRenderResolutionChanged(videoWidth, videoHeight, viewWidth, viewHeight)
+  }
+
   fun onSystemPointerCaptureChanged(hasCapture: Boolean) {
     inputManager.onSystemPointerCaptureChanged(hasCapture)
   }
@@ -410,6 +500,8 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
   fun selectTouchProfile(profileId: String) {
     inputManager.resetAll("Смена профиля Touch Mapping")
     touchMappingStore.selectProfile(profileId)
+    val cam = touchMappingStore.library.value.activeProfile().cameraLook
+    inputManager.setAimSensitivity(cam.sensitivityX, cam.sensitivityY)
   }
 
   fun createTouchProfile(name: String) {
@@ -420,6 +512,7 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
 
   fun saveTouchProfile(profile: TouchMappingProfile) {
     touchMappingStore.saveProfile(profile)
+    inputManager.setAimSensitivity(profile.cameraLook.sensitivityX, profile.cameraLook.sensitivityY)
   }
 
   fun deleteTouchProfile(profileId: String) {

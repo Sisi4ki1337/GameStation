@@ -20,16 +20,41 @@ enum class StreamResolution(
   FHD_1080P(label = "1080p", longEdge = 1920, shortEdge = 1080),
 }
 
+enum class MouseMode {
+  CURSOR,
+  CROSSHAIR,
+}
+
+enum class StreamBottleneck(val label: String) {
+  NONE("Норма"),
+  HOST_ENCODER("HOST (кодирование)"),
+  NETWORK("Сеть (передача)"),
+  CLIENT_DECODE("CLIENT (декодирование)"),
+  CLIENT_RENDER("CLIENT (отображение)"),
+}
+
 data class StreamConfig(
   val resolution: StreamResolution = StreamResolution.HD_720P,
   val fps: Int = 30,
   val bitrateKbps: Int = 6000,
   val lowLatencyMode: Boolean = true,
   val adaptiveQuality: Boolean = true,
-)
+) {
+  companion object {
+    /** Balanced default profile avoiding aggressive max-everything spikes on Wi-Fi / Android TV. */
+    fun recommendedBalanced(): StreamConfig = StreamConfig(
+      resolution = StreamResolution.HD_720P,
+      fps = 30,
+      bitrateKbps = 4500,
+      lowLatencyMode = true,
+      adaptiveQuality = true,
+    )
+  }
+}
 
 data class StreamStats(
   val fps: Int = 0,
+  val renderedFps: Int = 0,
   val bitrateKbps: Int = 0,
   val targetBitrateKbps: Int = 0,
   val width: Int = 0,
@@ -54,6 +79,10 @@ data class StreamStats(
   val freezeDurationMs: Long = 0L,
   val qualityLimitationReason: String = "",
   val adaptiveNote: String = "",
+  val bottleneck: StreamBottleneck = StreamBottleneck.NONE,
+  val bottleneckDetail: String = "",
+  val videoScalingMismatch: Boolean = false,
+  val renderResolutionChanges: Int = 0,
 )
 
 sealed interface HostStreamingState {

@@ -13,6 +13,7 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -28,13 +29,21 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.FullscreenExit
 import androidx.compose.material.icons.filled.Gamepad
+import androidx.compose.material.icons.filled.GpsFixed
 import androidx.compose.material.icons.filled.Keyboard
+import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.Mouse
 import androidx.compose.material.icons.filled.RestartAlt
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Tune
@@ -44,10 +53,12 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -58,6 +69,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
@@ -69,7 +81,9 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import com.example.core.input.TouchMappingProfile
 import com.example.core.model.InputDeviceStatus
+import com.example.core.model.MouseMode
 import com.example.core.model.RemoteHostInputStatus
+import com.example.core.model.StreamBottleneck
 import com.example.core.model.StreamConfig
 import com.example.core.model.StreamResolution
 import com.example.core.model.StreamStats
@@ -89,6 +103,8 @@ import com.example.ui.theme.TextSecondary
 import org.webrtc.EglBase
 import org.webrtc.RendererCommon
 import org.webrtc.SurfaceViewRenderer
+import org.webrtc.VideoFrame
+import org.webrtc.VideoSink
 import org.webrtc.VideoTrack
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -312,6 +328,13 @@ fun StreamTelemetryBadges(
         textColor = ElectricCyan,
         containerColor = ElectricCyanContainer,
       )
+      if (stats.renderedFps > 0) {
+        StatChip(
+          label = "Рендер: ${stats.renderedFps} FPS",
+          textColor = if (stats.fps >= 12 && stats.renderedFps < stats.fps - 6) AmberWarn else EmeraldPulse,
+          containerColor = ObsidianSurfaceHigh,
+        )
+      }
       val bitrateText = if (stats.targetBitrateKbps > 0) {
         "${formatBitrate(stats.bitrateKbps)} / ${formatBitrate(stats.targetBitrateKbps)}"
       } else {
@@ -402,6 +425,26 @@ fun StreamTelemetryBadges(
       )
     }
 
+    if (stats.bottleneck != StreamBottleneck.NONE) {
+      val detailSuffix = if (stats.bottleneckDetail.isNotBlank()) " (${stats.bottleneckDetail})" else ""
+      Text(
+        text = "Узкое место: ${stats.bottleneck.label}$detailSuffix",
+        style = MaterialTheme.typography.labelSmall,
+        color = if (stats.bottleneck == StreamBottleneck.NETWORK || stats.bottleneck == StreamBottleneck.CLIENT_DECODE) {
+          CrimsonError
+        } else {
+          AmberWarn
+        },
+        modifier = Modifier.testTag("stream_bottleneck_label"),
+      )
+    }
+    if (stats.videoScalingMismatch) {
+      Text(
+        text = "Масштабирование/выравнивание кадра не оптимально (${stats.width}×${stats.height}, смен: ${stats.renderResolutionChanges}). Попробуйте переключить HW/GPU Scaler.",
+        style = MaterialTheme.typography.labelSmall,
+        color = AmberWarn,
+      )
+    }
     if (stats.qualityLimitationReason.isNotBlank() &&
       !stats.qualityLimitationReason.equals("none", ignoreCase = true)
     ) {
@@ -441,12 +484,23 @@ private fun StatChip(
   }
 }
 
+private class CountingVideoSink(
+  private val onFrameDelivered: () -> Unit,
+) : VideoSink {
+  override fun onFrame(frame: VideoFrame) {
+    onFrameDelivered()
+  }
+}
+
 private class RemoteInputSurfaceContainer(context: Context) : FrameLayout(context) {
   var onMotionEvent: ((MotionEvent, Int, Int) -> Boolean)? = null
   var onKeyDispatch: ((KeyEvent) -> Boolean)? = null
   var onSystemPointerCaptureChanged: ((Boolean) -> Unit)? = null
   var onWindowFocusLost: (() -> Unit)? = null
+  var wantPointerCapture: Boolean = false
+  var enableInputCapture: Boolean = false
   var renderer: SurfaceViewRenderer? = null
+  var lastHwScalerEnabled: Boolean? = null
 
   init {
     isFocusable = true
@@ -459,11 +513,45 @@ private class RemoteInputSurfaceContainer(context: Context) : FrameLayout(contex
       val icon = if (hidden) {
         PointerIcon.getSystemIcon(context, PointerIcon.TYPE_NULL)
       } else {
-        PointerIcon.getSystemIcon(context, PointerIcon.TYPE_DEFAULT)
+        PointerIcon.getSystemIcon(context, PointerIcon.TYPE_ARROW)
       }
       pointerIcon = icon
       renderer?.pointerIcon = icon
     }
+  }
+
+  fun syncPointerCaptureRequest() {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+    post {
+      if (!isAttachedToWindow) return@post
+      if (enableInputCapture && wantPointerCapture) {
+        if (hasWindowFocus()) {
+          requestFocus()
+          if (!hasPointerCapture()) {
+            runCatching { requestPointerCapture() }
+          }
+        }
+      } else if (hasPointerCapture()) {
+        runCatching { releasePointerCapture() }
+      }
+    }
+  }
+
+  override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
+    // Intercept mouse button/hover/scroll before Compose or parent FrameLayout can consume BUTTON_TERTIARY (Android 14-16).
+    val isMouseAction = event.actionMasked == MotionEvent.ACTION_BUTTON_PRESS ||
+      event.actionMasked == MotionEvent.ACTION_BUTTON_RELEASE ||
+      event.actionMasked == MotionEvent.ACTION_SCROLL ||
+      event.actionMasked == MotionEvent.ACTION_HOVER_MOVE
+    if (isMouseAction && onMotionEvent != null) {
+      if (event.actionMasked == MotionEvent.ACTION_BUTTON_PRESS && !hasFocus()) {
+        requestFocus()
+      }
+      if (onMotionEvent?.invoke(event, width, height) == true) {
+        return true
+      }
+    }
+    return super.dispatchGenericMotionEvent(event)
   }
 
   override fun onGenericMotionEvent(event: MotionEvent): Boolean {
@@ -476,6 +564,9 @@ private class RemoteInputSurfaceContainer(context: Context) : FrameLayout(contex
   override fun onTouchEvent(event: MotionEvent): Boolean {
     if (event.actionMasked == MotionEvent.ACTION_DOWN) {
       requestFocus()
+      if (enableInputCapture && wantPointerCapture) {
+        syncPointerCaptureRequest()
+      }
     }
     if (onMotionEvent?.invoke(event, width, height) == true) {
       return true
@@ -492,7 +583,7 @@ private class RemoteInputSurfaceContainer(context: Context) : FrameLayout(contex
 
   override fun onPointerCaptureChange(hasCapture: Boolean) {
     super.onPointerCaptureChange(hasCapture)
-    applyCursorVisibility(hasCapture)
+    applyCursorVisibility(hasCapture || wantPointerCapture)
     onSystemPointerCaptureChanged?.invoke(hasCapture)
   }
 
@@ -501,6 +592,8 @@ private class RemoteInputSurfaceContainer(context: Context) : FrameLayout(contex
     if (!hasWindowFocus) {
       applyCursorVisibility(false)
       onWindowFocusLost?.invoke()
+    } else if (enableInputCapture && wantPointerCapture) {
+      syncPointerCaptureRequest()
     }
   }
 
@@ -519,40 +612,49 @@ fun WebRtcVideoSurface(
   modifier: Modifier = Modifier,
   enableInputCapture: Boolean = false,
   pointerCaptureEnabled: Boolean = false,
+  hideCursor: Boolean = pointerCaptureEnabled,
+  hardwareScalerEnabled: Boolean = true,
+  onVideoFrameDelivered: (() -> Unit)? = null,
+  onRenderResolutionChanged: ((videoW: Int, videoH: Int, viewW: Int, viewH: Int) -> Unit)? = null,
   onMotionEvent: ((MotionEvent, Int, Int) -> Boolean)? = null,
   onKeyEvent: ((KeyEvent) -> Boolean)? = null,
   onSystemPointerCaptureChanged: ((Boolean) -> Unit)? = null,
   onWindowFocusLost: (() -> Unit)? = null,
 ) {
   val containerRef = remember { mutableStateOf<RemoteInputSurfaceContainer?>(null) }
+  val countingSink = remember(onVideoFrameDelivered) {
+    if (onVideoFrameDelivered != null) CountingVideoSink(onVideoFrameDelivered) else null
+  }
 
-  DisposableEffect(videoTrack, containerRef.value) {
+  DisposableEffect(videoTrack, containerRef.value, countingSink) {
     val renderer = containerRef.value?.renderer
     if (renderer != null && videoTrack != null) {
       runCatching { videoTrack.addSink(renderer) }
+    }
+    if (countingSink != null && videoTrack != null) {
+      runCatching { videoTrack.addSink(countingSink) }
     }
     onDispose {
       if (renderer != null && videoTrack != null) {
         runCatching { videoTrack.removeSink(renderer) }
       }
+      if (countingSink != null && videoTrack != null) {
+        runCatching { videoTrack.removeSink(countingSink) }
+      }
     }
   }
 
-  DisposableEffect(pointerCaptureEnabled, enableInputCapture, containerRef.value) {
+  DisposableEffect(pointerCaptureEnabled, enableInputCapture, hideCursor, containerRef.value) {
     val view = containerRef.value
     if (view != null) {
-      view.applyCursorVisibility(enableInputCapture && pointerCaptureEnabled)
-      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-        if (enableInputCapture && pointerCaptureEnabled) {
-          view.requestFocus()
-          runCatching { view.requestPointerCapture() }
-        } else if (view.hasPointerCapture()) {
-          runCatching { view.releasePointerCapture() }
-        }
-      }
+      view.enableInputCapture = enableInputCapture
+      view.wantPointerCapture = pointerCaptureEnabled
+      view.applyCursorVisibility(enableInputCapture && hideCursor)
+      view.syncPointerCaptureRequest()
     }
     onDispose {
       if (view != null) {
+        view.wantPointerCapture = false
         view.applyCursorVisibility(false)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && view.hasPointerCapture()) {
           runCatching { view.releasePointerCapture() }
@@ -572,21 +674,34 @@ fun WebRtcVideoSurface(
 
   AndroidView(
     factory = { ctx ->
+      lateinit var container: RemoteInputSurfaceContainer
       val surfaceRenderer = SurfaceViewRenderer(ctx).apply {
         init(
           eglContext,
           object : RendererCommon.RendererEvents {
-            override fun onFirstFrameRendered() = Unit
-            override fun onFrameResolutionChanged(videoWidth: Int, videoHeight: Int, rotation: Int) = Unit
+            override fun onFirstFrameRendered() {
+              post { requestLayout() }
+            }
+
+            override fun onFrameResolutionChanged(videoWidth: Int, videoHeight: Int, rotation: Int) {
+              val isRotated = rotation == 90 || rotation == 270
+              val displayW = if (isRotated) videoHeight else videoWidth
+              val displayH = if (isRotated) videoWidth else videoHeight
+              post {
+                requestLayout()
+                onRenderResolutionChanged?.invoke(displayW, displayH, width, height)
+              }
+            }
           },
         )
         setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FIT)
-        setEnableHardwareScaler(true)
+        setEnableHardwareScaler(hardwareScalerEnabled)
         disableFpsReduction()
         setMirror(false)
       }
-      RemoteInputSurfaceContainer(ctx).apply {
+      container = RemoteInputSurfaceContainer(ctx).apply {
         renderer = surfaceRenderer
+        lastHwScalerEnabled = hardwareScalerEnabled
         addView(
           surfaceRenderer,
           FrameLayout.LayoutParams(
@@ -594,29 +709,366 @@ fun WebRtcVideoSurface(
             FrameLayout.LayoutParams.MATCH_PARENT,
           ),
         )
+        this.enableInputCapture = enableInputCapture
+        this.wantPointerCapture = pointerCaptureEnabled
         this.onMotionEvent = if (enableInputCapture) onMotionEvent else null
         this.onKeyDispatch = if (enableInputCapture) onKeyEvent else null
         this.onSystemPointerCaptureChanged = onSystemPointerCaptureChanged
         this.onWindowFocusLost = onWindowFocusLost
-        applyCursorVisibility(enableInputCapture && pointerCaptureEnabled)
+        applyCursorVisibility(enableInputCapture && hideCursor)
         if (enableInputCapture) {
           requestFocus()
         }
         containerRef.value = this
       }
+      container
     },
     update = { container ->
+      container.enableInputCapture = enableInputCapture
+      container.wantPointerCapture = pointerCaptureEnabled
       container.onMotionEvent = if (enableInputCapture) onMotionEvent else null
       container.onKeyDispatch = if (enableInputCapture) onKeyEvent else null
       container.onSystemPointerCaptureChanged = onSystemPointerCaptureChanged
       container.onWindowFocusLost = onWindowFocusLost
-      container.applyCursorVisibility(enableInputCapture && pointerCaptureEnabled)
+      if (container.lastHwScalerEnabled != hardwareScalerEnabled) {
+        container.lastHwScalerEnabled = hardwareScalerEnabled
+        runCatching {
+          container.renderer?.setEnableHardwareScaler(hardwareScalerEnabled)
+          container.renderer?.requestLayout()
+        }
+      }
+      container.applyCursorVisibility(enableInputCapture && hideCursor)
       if (containerRef.value !== container) {
         containerRef.value = container
       }
     },
     modifier = modifier.testTag("webrtc_video_surface"),
   )
+}
+
+@Composable
+fun CrosshairOverlay(
+  modifier: Modifier = Modifier,
+) {
+  Box(
+    modifier = modifier.testTag("crosshair_overlay"),
+    contentAlignment = Alignment.Center,
+  ) {
+    Canvas(modifier = Modifier.size(32.dp)) {
+      val cx = size.width / 2f
+      val cy = size.height / 2f
+      val gap = 4.dp.toPx()
+      val arm = 10.dp.toPx()
+      val outlineWidth = 3.dp.toPx()
+      val lineWidth = 1.6.dp.toPx()
+      val outlineColor = Color.Black.copy(alpha = 0.72f)
+
+      // Dark outline for contrast against bright and dark game frames
+      drawLine(outlineColor, Offset(cx - gap - arm, cy), Offset(cx - gap, cy), outlineWidth)
+      drawLine(outlineColor, Offset(cx + gap, cy), Offset(cx + gap + arm, cy), outlineWidth)
+      drawLine(outlineColor, Offset(cx, cy - gap - arm), Offset(cx, cy - gap), outlineWidth)
+      drawLine(outlineColor, Offset(cx, cy + gap), Offset(cx, cy + gap + arm), outlineWidth)
+
+      // Crisp cyan crosshair lines + center dot
+      drawLine(ElectricCyan, Offset(cx - gap - arm, cy), Offset(cx - gap, cy), lineWidth)
+      drawLine(ElectricCyan, Offset(cx + gap, cy), Offset(cx + gap + arm, cy), lineWidth)
+      drawLine(ElectricCyan, Offset(cx, cy - gap - arm), Offset(cx, cy - gap), lineWidth)
+      drawLine(ElectricCyan, Offset(cx, cy + gap), Offset(cx, cy + gap + arm), lineWidth)
+      drawCircle(outlineColor, radius = 2.6.dp.toPx(), center = Offset(cx, cy))
+      drawCircle(ElectricCyan, radius = 1.4.dp.toPx(), center = Offset(cx, cy))
+    }
+  }
+}
+
+@Composable
+fun FloatingStreamControlPanel(
+  pointerCaptureEnabled: Boolean,
+  mouseMode: MouseMode,
+  aimSensitivityX: Float,
+  aimSensitivityY: Float,
+  hardwareScalerEnabled: Boolean,
+  showHud: Boolean,
+  onTogglePointerCapture: (Boolean) -> Unit,
+  onToggleMouseMode: () -> Unit,
+  onAimSensitivityChange: (Float, Float) -> Unit,
+  onToggleHardwareScaler: (Boolean) -> Unit,
+  onToggleHud: () -> Unit,
+  onOpenTouchEditor: () -> Unit,
+  onResetInputState: () -> Unit,
+  onReturnToMenu: () -> Unit,
+  modifier: Modifier = Modifier,
+) {
+  var expanded by remember { mutableStateOf(false) }
+  var showInlineSettings by remember { mutableStateOf(false) }
+
+  Column(
+    modifier = modifier.testTag("floating_control_panel"),
+    horizontalAlignment = Alignment.End,
+    verticalArrangement = Arrangement.spacedBy(8.dp),
+  ) {
+    Surface(
+      color = ObsidianSurface.copy(alpha = 0.80f),
+      shape = RoundedCornerShape(14.dp),
+      border = BorderStroke(
+        width = 1.dp,
+        color = if (pointerCaptureEnabled || mouseMode == MouseMode.CROSSHAIR) {
+          ElectricCyan.copy(alpha = 0.7f)
+        } else {
+          OutlineSubtle
+        },
+      ),
+    ) {
+      IconButton(
+        onClick = {
+          expanded = !expanded
+          if (!expanded) showInlineSettings = false
+        },
+        modifier = Modifier.testTag("floating_panel_toggle"),
+      ) {
+        Box {
+          Icon(
+            imageVector = if (expanded) Icons.Default.Close else Icons.Default.Menu,
+            contentDescription = if (expanded) "Свернуть панель управления" else "Открыть панель управления",
+            tint = ElectricCyan,
+          )
+          if (!expanded && (pointerCaptureEnabled || mouseMode == MouseMode.CROSSHAIR)) {
+            Box(
+              modifier = Modifier
+                .size(8.dp)
+                .align(Alignment.TopEnd)
+                .background(
+                  color = if (pointerCaptureEnabled) CrimsonError else EmeraldPulse,
+                  shape = CircleShape,
+                ),
+            )
+          }
+        }
+      }
+    }
+
+    AnimatedVisibility(
+      visible = expanded,
+      enter = fadeIn(),
+      exit = fadeOut(),
+    ) {
+      Surface(
+        color = ObsidianSurface.copy(alpha = 0.92f),
+        shape = RoundedCornerShape(16.dp),
+        border = BorderStroke(1.dp, OutlineSubtle),
+        modifier = Modifier.widthIn(min = 240.dp, max = 300.dp),
+      ) {
+        Column(
+          modifier = Modifier
+            .verticalScroll(rememberScrollState())
+            .padding(10.dp),
+          verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+          Button(
+            onClick = { onTogglePointerCapture(!pointerCaptureEnabled) },
+            colors = ButtonDefaults.buttonColors(
+              containerColor = if (pointerCaptureEnabled) CrimsonContainer else ElectricCyanContainer,
+              contentColor = if (pointerCaptureEnabled) CrimsonError else ElectricCyan,
+            ),
+            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+            modifier = Modifier
+              .fillMaxWidth()
+              .testTag("floating_toggle_pointer_capture"),
+          ) {
+            Icon(
+              imageVector = Icons.Default.Mouse,
+              contentDescription = null,
+              modifier = Modifier.size(18.dp),
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+            Text(
+              text = if (pointerCaptureEnabled) "Освободить мышь" else "Захват мыши",
+              style = MaterialTheme.typography.labelLarge,
+            )
+          }
+
+          Button(
+            onClick = onToggleMouseMode,
+            colors = ButtonDefaults.buttonColors(
+              containerColor = if (mouseMode == MouseMode.CROSSHAIR) EmeraldContainer else ObsidianSurfaceHigh,
+              contentColor = if (mouseMode == MouseMode.CROSSHAIR) EmeraldPulse else TextPrimary,
+            ),
+            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+            modifier = Modifier
+              .fillMaxWidth()
+              .testTag("floating_toggle_mouse_mode"),
+          ) {
+            Icon(
+              imageVector = if (mouseMode == MouseMode.CROSSHAIR) Icons.Default.GpsFixed else Icons.Default.Mouse,
+              contentDescription = null,
+              modifier = Modifier.size(18.dp),
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+            Text(
+              text = if (mouseMode == MouseMode.CROSSHAIR) "Режим: Прицел" else "Режим: Курсор",
+              style = MaterialTheme.typography.labelLarge,
+            )
+          }
+
+          OutlinedButton(
+            onClick = { showInlineSettings = !showInlineSettings },
+            border = BorderStroke(1.dp, if (showInlineSettings) ElectricCyan else OutlineSubtle),
+            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+            modifier = Modifier
+              .fillMaxWidth()
+              .testTag("floating_open_control_settings"),
+          ) {
+            Icon(
+              imageVector = Icons.Default.Settings,
+              contentDescription = null,
+              tint = ElectricCyan,
+              modifier = Modifier.size(18.dp),
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+            Text(
+              text = "Настройки управления",
+              style = MaterialTheme.typography.labelLarge,
+              color = TextPrimary,
+            )
+          }
+
+          AnimatedVisibility(visible = showInlineSettings) {
+            Surface(
+              color = ObsidianSurfaceHigh,
+              shape = RoundedCornerShape(12.dp),
+              border = BorderStroke(1.dp, OutlineSubtle),
+              modifier = Modifier.fillMaxWidth(),
+            ) {
+              Column(
+                modifier = Modifier.padding(10.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+              ) {
+                Text(
+                  text = "Чувствительность X: ${String.format("%.2f×", aimSensitivityX)}",
+                  style = MaterialTheme.typography.labelSmall,
+                  color = TextPrimary,
+                )
+                Slider(
+                  value = aimSensitivityX,
+                  onValueChange = { onAimSensitivityChange(it, aimSensitivityY) },
+                  valueRange = 0.2f..3.5f,
+                  modifier = Modifier.testTag("floating_sens_x_slider"),
+                )
+                Text(
+                  text = "Чувствительность Y: ${String.format("%.2f×", aimSensitivityY)}",
+                  style = MaterialTheme.typography.labelSmall,
+                  color = TextPrimary,
+                )
+                Slider(
+                  value = aimSensitivityY,
+                  onValueChange = { onAimSensitivityChange(aimSensitivityX, it) },
+                  valueRange = 0.2f..3.5f,
+                  modifier = Modifier.testTag("floating_sens_y_slider"),
+                )
+                Row(
+                  modifier = Modifier.fillMaxWidth(),
+                  horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                  FilterChip(
+                    selected = hardwareScalerEnabled,
+                    onClick = { onToggleHardwareScaler(!hardwareScalerEnabled) },
+                    label = {
+                      Text(
+                        text = if (hardwareScalerEnabled) "HW Scaler" else "GPU EGL",
+                        style = MaterialTheme.typography.labelSmall,
+                      )
+                    },
+                    modifier = Modifier.testTag("floating_hw_scaler_toggle"),
+                  )
+                  FilterChip(
+                    selected = showHud,
+                    onClick = onToggleHud,
+                    leadingIcon = {
+                      Icon(
+                        imageVector = if (showHud) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                        contentDescription = null,
+                        modifier = Modifier.size(14.dp),
+                      )
+                    },
+                    label = {
+                      Text(
+                        text = if (showHud) "HUD: ВКЛ" else "HUD: ВЫКЛ",
+                        style = MaterialTheme.typography.labelSmall,
+                      )
+                    },
+                    modifier = Modifier.testTag("floating_toggle_hud"),
+                  )
+                }
+                OutlinedButton(
+                  onClick = {
+                    expanded = false
+                    showInlineSettings = false
+                    onOpenTouchEditor()
+                  },
+                  border = BorderStroke(1.dp, OutlineSubtle),
+                  modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("floating_open_touch_editor"),
+                ) {
+                  Icon(
+                    imageVector = Icons.Default.Gamepad,
+                    contentDescription = null,
+                    tint = ElectricCyan,
+                    modifier = Modifier.size(16.dp),
+                  )
+                  Spacer(modifier = Modifier.width(6.dp))
+                  Text("Раскладка Touch Mapping", style = MaterialTheme.typography.labelSmall, color = TextPrimary)
+                }
+                OutlinedButton(
+                  onClick = onResetInputState,
+                  border = BorderStroke(1.dp, OutlineSubtle),
+                  modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("floating_reset_input"),
+                ) {
+                  Icon(
+                    imageVector = Icons.Default.RestartAlt,
+                    contentDescription = null,
+                    tint = AmberWarn,
+                    modifier = Modifier.size(16.dp),
+                  )
+                  Spacer(modifier = Modifier.width(6.dp))
+                  Text("Сброс клавиш", style = MaterialTheme.typography.labelSmall, color = TextPrimary)
+                }
+              }
+            }
+          }
+
+          HorizontalDivider(color = OutlineSubtle)
+
+          OutlinedButton(
+            onClick = {
+              expanded = false
+              showInlineSettings = false
+              onReturnToMenu()
+            },
+            border = BorderStroke(1.dp, CrimsonError.copy(alpha = 0.55f)),
+            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+            modifier = Modifier
+              .fillMaxWidth()
+              .testTag("floating_return_menu"),
+          ) {
+            Icon(
+              imageVector = Icons.Default.FullscreenExit,
+              contentDescription = null,
+              tint = CrimsonError,
+              modifier = Modifier.size(18.dp),
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+            Text(
+              text = "В меню GameStation",
+              style = MaterialTheme.typography.labelLarge,
+              color = CrimsonError,
+            )
+          }
+        }
+      }
+    }
+  }
 }
 
 @Composable
@@ -630,10 +1082,19 @@ fun FullscreenStreamOverlay(
   remoteHostInputStatus: RemoteHostInputStatus = RemoteHostInputStatus(),
   inputForwardingEnabled: Boolean = true,
   pointerCaptureEnabled: Boolean = false,
+  mouseMode: MouseMode = MouseMode.CURSOR,
+  aimSensitivityX: Float = 1.2f,
+  aimSensitivityY: Float = 1.2f,
+  hardwareScalerEnabled: Boolean = true,
   touchMappingEnabled: Boolean = false,
   activeTouchProfile: TouchMappingProfile? = null,
   onToggleInputForwarding: (Boolean) -> Unit = {},
   onTogglePointerCapture: (Boolean) -> Unit = {},
+  onToggleMouseMode: () -> Unit = {},
+  onAimSensitivityChange: (Float, Float) -> Unit = { _, _ -> },
+  onToggleHardwareScaler: (Boolean) -> Unit = {},
+  onVideoFrameDelivered: (() -> Unit)? = null,
+  onRenderResolutionChanged: ((videoW: Int, videoH: Int, viewW: Int, viewH: Int) -> Unit)? = null,
   onSystemPointerCaptureChanged: (Boolean) -> Unit = {},
   onWindowFocusLost: () -> Unit = {},
   onOpenTouchEditor: () -> Unit = {},
@@ -684,6 +1145,10 @@ fun FullscreenStreamOverlay(
       eglContext = eglContext,
       enableInputCapture = inputForwardingEnabled,
       pointerCaptureEnabled = pointerCaptureEnabled,
+      hideCursor = pointerCaptureEnabled || mouseMode == MouseMode.CROSSHAIR,
+      hardwareScalerEnabled = hardwareScalerEnabled,
+      onVideoFrameDelivered = onVideoFrameDelivered,
+      onRenderResolutionChanged = onRenderResolutionChanged,
       onMotionEvent = onMotionEvent,
       onKeyEvent = onKeyEvent,
       onSystemPointerCaptureChanged = onSystemPointerCaptureChanged,
@@ -696,6 +1161,10 @@ fun FullscreenStreamOverlay(
         profile = activeTouchProfile,
         modifier = Modifier.fillMaxSize(),
       )
+    }
+
+    if (mouseMode == MouseMode.CROSSHAIR) {
+      CrosshairOverlay(modifier = Modifier.align(Alignment.Center))
     }
 
     // Prominent on-screen emergency release pill while mouse is captured
@@ -738,7 +1207,8 @@ fun FullscreenStreamOverlay(
       exit = fadeOut(),
       modifier = Modifier
         .align(Alignment.TopCenter)
-        .fillMaxWidth(),
+        .fillMaxWidth()
+        .padding(end = 68.dp),
     ) {
       Surface(
         color = ObsidianSurface.copy(alpha = 0.88f),
@@ -747,7 +1217,7 @@ fun FullscreenStreamOverlay(
         modifier = Modifier
           .fillMaxWidth()
           .safeDrawingPadding()
-          .padding(horizontal = 12.dp, vertical = 8.dp),
+          .padding(start = 12.dp, top = 8.dp, bottom = 8.dp),
       ) {
         Column(
           modifier = Modifier
@@ -863,6 +1333,31 @@ fun FullscreenStreamOverlay(
               modifier = Modifier.testTag("fullscreen_toggle_pointer"),
             )
 
+            FilterChip(
+              selected = mouseMode == MouseMode.CROSSHAIR,
+              onClick = onToggleMouseMode,
+              leadingIcon = {
+                Icon(
+                  imageVector = Icons.Default.GpsFixed,
+                  contentDescription = null,
+                  modifier = Modifier.size(15.dp),
+                )
+              },
+              label = {
+                Text(
+                  text = if (mouseMode == MouseMode.CROSSHAIR) "Прицел" else "Курсор",
+                  style = MaterialTheme.typography.labelSmall,
+                )
+              },
+              colors = FilterChipDefaults.filterChipColors(
+                selectedContainerColor = EmeraldContainer,
+                selectedLabelColor = EmeraldPulse,
+                containerColor = ObsidianSurfaceHigh,
+                labelColor = TextSecondary,
+              ),
+              modifier = Modifier.testTag("fullscreen_toggle_mouse_mode"),
+            )
+
             OutlinedButton(
               onClick = onOpenTouchEditor,
               contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
@@ -922,28 +1417,27 @@ fun FullscreenStreamOverlay(
       }
     }
 
-    if (!showHud) {
-      Surface(
-        color = ObsidianSurface.copy(alpha = 0.72f),
-        shape = RoundedCornerShape(12.dp),
-        border = BorderStroke(1.dp, OutlineSubtle),
-        modifier = Modifier
-          .align(Alignment.TopEnd)
-          .safeDrawingPadding()
-          .padding(12.dp),
-      ) {
-        IconButton(
-          onClick = { showHud = true },
-          modifier = Modifier.testTag("fullscreen_show_hud_button"),
-        ) {
-          Icon(
-            imageVector = Icons.Default.Visibility,
-            contentDescription = "Показать панель телеметрии",
-            tint = ElectricCyan,
-          )
-        }
-      }
-    }
+    // Compact collapsible control panel stays accessible even when telemetry HUD is hidden
+    FloatingStreamControlPanel(
+      pointerCaptureEnabled = pointerCaptureEnabled,
+      mouseMode = mouseMode,
+      aimSensitivityX = aimSensitivityX,
+      aimSensitivityY = aimSensitivityY,
+      hardwareScalerEnabled = hardwareScalerEnabled,
+      showHud = showHud,
+      onTogglePointerCapture = onTogglePointerCapture,
+      onToggleMouseMode = onToggleMouseMode,
+      onAimSensitivityChange = onAimSensitivityChange,
+      onToggleHardwareScaler = onToggleHardwareScaler,
+      onToggleHud = { showHud = !showHud },
+      onOpenTouchEditor = onOpenTouchEditor,
+      onResetInputState = onResetInputState,
+      onReturnToMenu = onExitFullscreen,
+      modifier = Modifier
+        .align(Alignment.TopEnd)
+        .safeDrawingPadding()
+        .padding(top = 8.dp, end = 12.dp),
+    )
   }
 }
 

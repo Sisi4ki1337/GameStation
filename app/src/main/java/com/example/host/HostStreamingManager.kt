@@ -6,6 +6,7 @@ import android.media.projection.MediaProjection
 import android.os.Build
 import android.view.WindowManager
 import com.example.core.model.HostStreamingState
+import com.example.core.model.StreamBottleneck
 import com.example.core.model.StreamConfig
 import com.example.core.model.StreamResolution
 import com.example.core.model.StreamStats
@@ -59,7 +60,7 @@ class HostStreamingManager(
 
   private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-  private val _config = MutableStateFlow(StreamConfig())
+  private val _config = MutableStateFlow(StreamConfig.recommendedBalanced())
   val config: StateFlow<StreamConfig> = _config.asStateFlow()
 
   private val _streamingState = MutableStateFlow<HostStreamingState>(HostStreamingState.Idle)
@@ -76,7 +77,7 @@ class HostStreamingManager(
   private var videoSource: VideoSource? = null
   private var localVideoTrack: VideoTrack? = null
 
-  private var effectiveConfig: StreamConfig = StreamConfig()
+  private var effectiveConfig: StreamConfig = StreamConfig.recommendedBalanced()
   private var captureWidth: Int = 1280
   private var captureHeight: Int = 720
   private var statsJob: Job? = null
@@ -636,6 +637,7 @@ class HostStreamingManager(
         lossPercent = lossPercent,
         lostDelta = packetDelta,
         limitationReason = limitationReason,
+        avgEncodeMs = avgEncodeMs,
       )
     }
 
@@ -645,6 +647,32 @@ class HostStreamingManager(
       encoder.isNotBlank() -> encoder
       codecMime.isNotBlank() -> codecMime
       else -> "Не определён"
+    }
+
+    val (bottleneck, bottleneckDetail) = when {
+      limitationReason.equals("cpu", ignoreCase = true) ||
+        (avgEncodeMs != null && avgEncodeMs > 28.0) ||
+        hwClass == false -> {
+        val reasonParts = buildList {
+          if (limitationReason.equals("cpu", ignoreCase = true)) add("cpu")
+          if (avgEncodeMs != null && avgEncodeMs > 28.0) {
+            add(String.format("encode %.1f мс", avgEncodeMs))
+          }
+          if (hwClass == false) add("SW кодек")
+        }
+        StreamBottleneck.HOST_ENCODER to reasonParts.joinToString(", ")
+      }
+      lossPercent > 2.5 ||
+        (rttMs != null && rttMs > 90L) ||
+        limitationReason.equals("bandwidth", ignoreCase = true) -> {
+        val reasonParts = buildList {
+          if (lossPercent > 2.5) add(String.format("потери %.1f%%", lossPercent))
+          if (rttMs != null && rttMs > 90L) add("RTT ${rttMs} мс")
+          if (limitationReason.equals("bandwidth", ignoreCase = true)) add("bandwidth")
+        }
+        StreamBottleneck.NETWORK to reasonParts.joinToString(", ")
+      }
+      else -> StreamBottleneck.NONE to ""
     }
 
     _stats.value = _stats.value.copy(
@@ -669,6 +697,9 @@ class HostStreamingManager(
       pliCount = pliCount,
       qualityLimitationReason = limitationReason,
       adaptiveNote = adaptiveNote,
+      bottleneck = bottleneck,
+      bottleneckDetail = bottleneckDetail,
+      videoScalingMismatch = width > 0 && height > 0 && (width % 16 != 0 || height % 16 != 0),
     )
   }
 
@@ -677,11 +708,15 @@ class HostStreamingManager(
     lossPercent: Double,
     lostDelta: Long,
     limitationReason: String,
+    avgEncodeMs: Double?,
   ) {
     val target = _config.value
     val current = effectiveConfig
-    val congested = lossPercent > 3.5 || lostDelta >= 8 || (rttMs != null && rttMs > 110L) ||
+    val encoderLimited = limitationReason.equals("cpu", ignoreCase = true) ||
+      (avgEncodeMs != null && avgEncodeMs > 28.0)
+    val networkCongested = lossPercent > 3.5 || lostDelta >= 8 || (rttMs != null && rttMs > 110L) ||
       limitationReason.equals("bandwidth", ignoreCase = true)
+    val congested = encoderLimited || networkCongested
 
     if (congested) {
       congestionStreak++
@@ -690,7 +725,15 @@ class HostStreamingManager(
         congestionStreak = 0
         var updated = current
         var changed = false
-        if (current.bitrateKbps > 1800) {
+        if (encoderLimited && current.resolution == StreamResolution.FHD_1080P) {
+          updated = updated.copy(resolution = StreamResolution.HD_720P)
+          changed = true
+          adaptiveNote = "Нагрузка кодера: снижено → 720p"
+        } else if (encoderLimited && current.fps > 30) {
+          updated = updated.copy(fps = 30)
+          changed = true
+          adaptiveNote = "Нагрузка кодера: снижен FPS → 30"
+        } else if (current.bitrateKbps > 1800) {
           val reduced = ((current.bitrateKbps * 4) / 5).coerceAtLeast(1500)
           updated = updated.copy(bitrateKbps = reduced)
           changed = true
@@ -709,7 +752,9 @@ class HostStreamingManager(
         }
       }
     } else if (lossPercent < 0.8 && (rttMs == null || rttMs < 45L) &&
-      !limitationReason.equals("bandwidth", ignoreCase = true)
+      !limitationReason.equals("bandwidth", ignoreCase = true) &&
+      !limitationReason.equals("cpu", ignoreCase = true) &&
+      (avgEncodeMs == null || avgEncodeMs < 18.0)
     ) {
       congestionStreak = 0
       if (current != target) {
@@ -861,19 +906,30 @@ class HostStreamingManager(
   }
 
   private fun computeCaptureDimensions(config: StreamConfig, aspectRatio: Float): Pair<Int, Int> {
-    val shortEdge = config.resolution.shortEdge
-    val longEdge = config.resolution.longEdge
-    val rawW: Int
-    val rawH: Int
-    if (aspectRatio >= 1f) {
-      rawH = shortEdge
-      rawW = (shortEdge * aspectRatio).roundToInt().coerceAtMost(longEdge)
-    } else {
-      rawW = shortEdge
-      rawH = (shortEdge / aspectRatio).roundToInt().coerceAtMost(longEdge)
+    return alignCaptureDimensions(config, aspectRatio)
+  }
+
+  companion object {
+    /**
+     * Aligns capture width & height to multiples of 16 pixels so hardware H.264 encoders/decoders
+     * (Qualcomm, MTK, Amlogic on Android 9 TV & Android 14-16 phones) avoid macroblock stride tearing.
+     */
+    fun alignCaptureDimensions(config: StreamConfig, aspectRatio: Float): Pair<Int, Int> {
+      val safeAspect = if (aspectRatio.isFinite() && aspectRatio > 0f) aspectRatio else 16f / 9f
+      val shortEdge = config.resolution.shortEdge
+      val longEdge = config.resolution.longEdge
+      val rawW: Int
+      val rawH: Int
+      if (safeAspect >= 1f) {
+        rawH = shortEdge
+        rawW = (shortEdge * safeAspect).roundToInt().coerceAtMost(longEdge)
+      } else {
+        rawW = shortEdge
+        rawH = (shortEdge / safeAspect).roundToInt().coerceAtMost(longEdge)
+      }
+      val alignedW = (rawW and 15.inv()).coerceAtLeast(320)
+      val alignedH = (rawH and 15.inv()).coerceAtLeast(320)
+      return alignedW to alignedH
     }
-    val evenW = (rawW and 1.inv()).coerceAtLeast(320)
-    val evenH = (rawH and 1.inv()).coerceAtLeast(320)
-    return evenW to evenH
   }
 }

@@ -120,10 +120,10 @@ class WebRtcFactoryHolder(context: Context) {
       if (h264Payloads.isEmpty()) return sdp
 
       val prioritizedH264 = if (lowLatencyMode) {
-        // Put Constrained Baseline (42e0 / 4200) before High Profile (640c) to avoid B-frame latency
+        // Put Baseline / Constrained Baseline (profile-level-id=42*) before Main (4d) / High (64) to avoid B-frame latency
         val baseline = h264Payloads.filter { pt ->
           val fmtp = fmtpProfileByPt[pt]?.lowercase().orEmpty()
-          fmtp.contains("profile-level-id=42e0") || fmtp.contains("profile-level-id=4200")
+          fmtp.contains("profile-level-id=42")
         }
         val others = h264Payloads.filterNot { it in baseline }
         baseline + others

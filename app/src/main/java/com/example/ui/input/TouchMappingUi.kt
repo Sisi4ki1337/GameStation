@@ -661,16 +661,47 @@ fun TouchMappingEditorDialog(
 
               selectedTarget == "camera" -> {
                 Text(
-                  text = "Камера (чувствительность: ${String.format("%.2f×", draft.cameraLook.sensitivity)})",
+                  text = "Камера X: ${String.format("%.2f×", draft.cameraLook.sensitivityX)}  •  Y: ${String.format("%.2f×", draft.cameraLook.sensitivityY)}",
                   style = MaterialTheme.typography.labelLarge,
                   color = HostCoral,
                 )
+                Text(
+                  text = "Чувствительность X",
+                  style = MaterialTheme.typography.labelSmall,
+                  color = TextSecondary,
+                )
                 Slider(
-                  value = draft.cameraLook.sensitivity,
-                  onValueChange = {
-                    draft = draft.copy(cameraLook = draft.cameraLook.copy(sensitivity = it))
+                  value = draft.cameraLook.sensitivityX,
+                  onValueChange = { nextX ->
+                    val avg = ((nextX + draft.cameraLook.sensitivityY) / 2f)
+                    draft = draft.copy(
+                      cameraLook = draft.cameraLook.copy(
+                        sensitivityX = nextX,
+                        sensitivity = avg,
+                      ),
+                    )
                   },
-                  valueRange = 0.3f..3.0f,
+                  valueRange = 0.2f..3.5f,
+                  modifier = Modifier.testTag("touch_editor_sens_x_slider"),
+                )
+                Text(
+                  text = "Чувствительность Y",
+                  style = MaterialTheme.typography.labelSmall,
+                  color = TextSecondary,
+                )
+                Slider(
+                  value = draft.cameraLook.sensitivityY,
+                  onValueChange = { nextY ->
+                    val avg = ((draft.cameraLook.sensitivityX + nextY) / 2f)
+                    draft = draft.copy(
+                      cameraLook = draft.cameraLook.copy(
+                        sensitivityY = nextY,
+                        sensitivity = avg,
+                      ),
+                    )
+                  },
+                  valueRange = 0.2f..3.5f,
+                  modifier = Modifier.testTag("touch_editor_sens_y_slider"),
                 )
                 FilterChip(
                   selected = draft.cameraLook.invertY,

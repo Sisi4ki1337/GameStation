@@ -25,6 +25,8 @@ class TouchMappingEvaluator {
   private var stickNormX: Float = 0f
   private var stickNormY: Float = 0f
   private var cameraActive: Boolean = false
+  private var lastCameraAnchorX: Float = 0.72f
+  private var lastCameraAnchorY: Float = 0.45f
 
   fun processKey(
     profile: TouchMappingProfile,
@@ -135,12 +137,21 @@ class TouchMappingEvaluator {
     profile: TouchMappingProfile,
     dx: Float,
     dy: Float,
+    forceEnabled: Boolean = false,
+    overrideSensX: Float? = null,
+    overrideSensY: Float? = null,
   ): TouchSlotDto? = synchronized(lock) {
     val cam = profile.cameraLook
-    if (!cam.enabled) return null
+    if (!forceEnabled && !cam.enabled) return null
     if (dx == 0f && dy == 0f) return null
-    val scaledDx = dx * cam.sensitivity
-    val scaledDy = (if (cam.invertY) -dy else dy) * cam.sensitivity
+    val sensX = (overrideSensX ?: cam.sensitivityX).coerceIn(0.15f, 4.0f)
+    val sensY = (overrideSensY ?: cam.sensitivityY).coerceIn(0.15f, 4.0f)
+    val scaledDx = dx * sensX
+    val scaledDy = (if (cam.invertY) -dy else dy) * sensY
+    val anchorX = cam.anchorX.coerceIn(0.1f, 0.95f)
+    val anchorY = cam.anchorY.coerceIn(0.1f, 0.90f)
+    lastCameraAnchorX = anchorX
+    lastCameraAnchorY = anchorY
     val phase = if (!cameraActive) {
       cameraActive = true
       PHASE_DOWN
@@ -150,8 +161,8 @@ class TouchMappingEvaluator {
     TouchSlotDto(
       slotId = SLOT_CAMERA_LOOK,
       phase = phase,
-      xNorm = cam.anchorX.coerceIn(0.1f, 0.95f),
-      yNorm = cam.anchorY.coerceIn(0.1f, 0.90f),
+      xNorm = anchorX,
+      yNorm = anchorY,
       dx = scaledDx,
       dy = scaledDy,
       isCamera = true,
@@ -165,8 +176,8 @@ class TouchMappingEvaluator {
       TouchSlotDto(
         slotId = SLOT_CAMERA_LOOK,
         phase = PHASE_UP,
-        xNorm = 0.72f,
-        yNorm = 0.45f,
+        xNorm = lastCameraAnchorX,
+        yNorm = lastCameraAnchorY,
         isCamera = true,
       ),
     )
