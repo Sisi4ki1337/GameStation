@@ -32,7 +32,6 @@ import org.webrtc.RtpTransceiver
 import org.webrtc.SessionDescription
 import org.webrtc.VideoTrack
 import java.util.concurrent.atomic.AtomicInteger
-import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.resume
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -65,7 +64,7 @@ class ClientStreamingManager(
   var signalingDelegate: SignalingDelegate? = null
 
   @Volatile
-  var currentConfig: StreamConfig = StreamConfig.recommendedBalanced()
+  var currentConfig: StreamConfig = StreamConfig()
 
   private var peerConnection: PeerConnection? = null
   private var hasRemoteDescription: Boolean = false
@@ -75,6 +74,7 @@ class ClientStreamingManager(
 
   private var lastBytesReceived: Long = 0L
   private var lastFramesDecoded: Long = 0L
+  private var lastFramesRendered: Long = 0L
   private var lastFramesDropped: Long = 0L
   private var lastFreezeCount: Long = 0L
   private var lastDecodeTimeSec: Double = 0.0
@@ -84,8 +84,6 @@ class ClientStreamingManager(
   private var lastPacketsReceived: Long = 0L
   private var lastStatsTimeMs: Long = 0L
 
-  private val deliveredFramesCounter = AtomicLong(0L)
-  private var lastDeliveredFramesSnapshot: Long = 0L
   private val renderResolutionChanges = AtomicInteger(0)
   @Volatile private var lastVideoWidth: Int = 0
   @Volatile private var lastVideoHeight: Int = 0
@@ -94,11 +92,6 @@ class ClientStreamingManager(
 
   fun updateDesiredConfig(config: StreamConfig) {
     currentConfig = config
-  }
-
-  /** Lightweight lock-free sink hook called by WebRtcVideoSurface for rendered FPS diagnostics. */
-  fun onVideoFrameDelivered() {
-    deliveredFramesCounter.incrementAndGet()
   }
 
   fun onRenderResolutionChanged(videoWidth: Int, videoHeight: Int, viewWidth: Int, viewHeight: Int) {
@@ -245,8 +238,7 @@ class ClientStreamingManager(
       runCatching { pc.dispose() }
     }
     peerConnection = null
-    deliveredFramesCounter.set(0L)
-    lastDeliveredFramesSnapshot = 0L
+    lastFramesRendered = 0L
     renderResolutionChanges.set(0)
     lastVideoWidth = 0
     lastVideoHeight = 0
@@ -364,7 +356,7 @@ class ClientStreamingManager(
     lastJitterEmittedCount = 0L
     lastPacketsLost = 0L
     lastPacketsReceived = 0L
-    lastDeliveredFramesSnapshot = deliveredFramesCounter.get()
+    lastFramesRendered = 0L
     lastStatsTimeMs = 0L
 
     statsJob = scope.launch {
@@ -394,6 +386,7 @@ class ClientStreamingManager(
     val statsMap = report.statsMap
     var bytesReceived = 0L
     var framesDecoded = 0L
+    var framesRendered = 0L
     var framesDropped = 0L
     var reportedFps = 0
     var width = 0
@@ -427,6 +420,10 @@ class ClientStreamingManager(
             bytesReceived = (members["bytesReceived"] as? Number)?.toLong() ?: bytesReceived
             framesDecoded = (members["framesDecoded"] as? Number)?.toLong() ?: framesDecoded
             framesDropped = (members["framesDropped"] as? Number)?.toLong() ?: framesDropped
+            val framesRenderedVal = (members["framesRendered"] as? Number)?.toLong()
+            if (framesRenderedVal != null && framesRenderedVal >= 0L) {
+              framesRendered = framesRenderedVal
+            }
             reportedFps = (members["framesPerSecond"] as? Number)?.toDouble()?.roundToInt() ?: 0
             width = (members["frameWidth"] as? Number)?.toInt() ?: width
             height = (members["frameHeight"] as? Number)?.toInt() ?: height
@@ -527,15 +524,14 @@ class ClientStreamingManager(
       lossPercent = 0.0
     }
 
-    val deliveredNow = deliveredFramesCounter.get()
     val renderedFps: Int
     val droppedDelta: Long
     val freezeDelta: Long
 
     if (lastStatsTimeMs > 0L) {
       val dtMs = (now - lastStatsTimeMs).coerceAtLeast(1L)
-      renderedFps = if (deliveredNow >= lastDeliveredFramesSnapshot) {
-        (((deliveredNow - lastDeliveredFramesSnapshot) * 1000.0) / dtMs).roundToInt()
+      renderedFps = if (framesRendered > 0L && framesRendered >= lastFramesRendered) {
+        (((framesRendered - lastFramesRendered) * 1000.0) / dtMs).roundToInt()
       } else {
         0
       }
@@ -549,6 +545,7 @@ class ClientStreamingManager(
 
     lastBytesReceived = bytesReceived
     lastFramesDecoded = framesDecoded
+    lastFramesRendered = framesRendered
     lastFramesDropped = framesDropped
     lastFreezeCount = freezeCount
     lastDecodeTimeSec = decodeTimeSec
@@ -556,7 +553,6 @@ class ClientStreamingManager(
     lastJitterEmittedCount = jitterEmitted
     lastPacketsLost = packetsLost
     lastPacketsReceived = packetsReceived
-    lastDeliveredFramesSnapshot = deliveredNow
     lastStatsTimeMs = now
 
     // Honest classification strictly from reported decoderImplementation
@@ -574,7 +570,7 @@ class ClientStreamingManager(
     val aspectMismatch = if (effectiveVideoW > 0 && effectiveVideoH > 0 && lastViewWidth > 0 && lastViewHeight > 0) {
       val videoRatio = effectiveVideoW.toFloat() / effectiveVideoH.toFloat()
       val viewRatio = lastViewWidth.toFloat() / lastViewHeight.toFloat()
-      abs(videoRatio - viewRatio) / viewRatio > 0.12f
+      abs(videoRatio - viewRatio) / viewRatio > 0.16f
     } else {
       false
     }
@@ -609,9 +605,9 @@ class ClientStreamingManager(
         }
         StreamBottleneck.CLIENT_DECODE to parts.joinToString(", ")
       }
-      (fps >= 12 && deliveredNow > 0L && renderedFps < fps - 6) || nonAlignedFrame -> {
+      (fps >= 12 && framesRendered > 0L && renderedFps < fps - 6) || nonAlignedFrame -> {
         val parts = buildList {
-          if (fps >= 12 && deliveredNow > 0L && renderedFps < fps - 6) {
+          if (fps >= 12 && framesRendered > 0L && renderedFps < fps - 6) {
             add("рендер $renderedFps/$fps FPS")
           }
           if (nonAlignedFrame) add("размер ${effectiveVideoW}×${effectiveVideoH} не кратен 16")

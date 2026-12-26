@@ -1039,4 +1039,129 @@ class GameStationRobolectricTest {
       eglBase.release()
     }
   }
+
+  @Test
+  fun `mouse release always increments release epoch and restores cursor visibility`() {
+    val app = ApplicationProvider.getApplicationContext<Application>()
+    val input = ClientInputManager(app)
+    val initialReleaseEpoch = input.releaseRequestEpoch.value
+
+    // Even when logical capture is already false, explicit release forces OS release epoch
+    input.setPointerCaptureEnabled(false, "Повторное освобождение")
+    assertTrue(input.releaseRequestEpoch.value > initialReleaseEpoch)
+    assertFalse(input.pointerCaptureEnabled.value)
+    assertFalse(input.systemPointerCaptureActive.value)
+    assertTrue(input.cursorVisible.value)
+
+    // Capture hides cursor and emits capture epoch
+    val captureBefore = input.captureRequestEpoch.value
+    input.setPointerCaptureEnabled(true, "Тест захвата")
+    assertTrue(input.pointerCaptureEnabled.value)
+    assertFalse(input.cursorVisible.value)
+    assertTrue(input.captureRequestEpoch.value > captureBefore)
+
+    // Release restores cursor and emits release epoch
+    val releaseBefore = input.releaseRequestEpoch.value
+    input.setPointerCaptureEnabled(false, "Освобождено пользователем")
+    assertFalse(input.pointerCaptureEnabled.value)
+    assertTrue(input.cursorVisible.value)
+    assertTrue(input.releaseRequestEpoch.value > releaseBefore)
+
+    // Unwanted OS capture callback while logical flag is false must emit force-release epoch
+    val releaseBeforeOs = input.releaseRequestEpoch.value
+    input.onSystemPointerCaptureChanged(true)
+    assertTrue(input.releaseRequestEpoch.value > releaseBeforeOs)
+    assertTrue(input.cursorVisible.value)
+  }
+
+  @Test
+  fun `switching back to cursor mode releases capture restores cursor and sends hideCursor false`() {
+    val app = ApplicationProvider.getApplicationContext<Application>()
+    val input = ClientInputManager(app)
+    val sentBatches = mutableListOf<TouchSlotsBatchDto>()
+    input.transportDelegate = object : ClientInputManager.TransportDelegate {
+      override fun sendMouseMove(dto: MouseMoveInputDto) = Unit
+      override fun sendMouseButton(dto: MouseButtonInputDto) = Unit
+      override fun sendMouseScroll(dto: MouseScrollInputDto) = Unit
+      override fun sendKey(dto: KeyInputDto) = Unit
+      override fun sendTouchSlots(dto: TouchSlotsBatchDto) {
+        sentBatches.add(dto)
+      }
+      override fun sendTouchReset(dto: TouchResetDto) = Unit
+      override fun sendInputReset(dto: InputResetDto) = Unit
+      override fun sendStateSync(dto: InputStateSyncDto) = Unit
+    }
+
+    input.touchMappingProvider = { TouchMappingLibrary(enabled = true) }
+    input.setPointerCaptureEnabled(true)
+    input.setMouseMode(MouseMode.CROSSHAIR)
+    assertFalse(input.cursorVisible.value)
+
+    // Produce camera move so switching back lifts active camera slot
+    val move = MotionEvent.obtain(0L, 10L, MotionEvent.ACTION_MOVE, 24f, 12f, 0).apply {
+      source = InputDevice.SOURCE_MOUSE
+    }
+    try {
+      input.handleMotionEvent(move, 1280, 720)
+    } finally {
+      move.recycle()
+    }
+
+    val releaseBefore = input.releaseRequestEpoch.value
+    input.setMouseMode(MouseMode.CURSOR)
+    assertEquals(MouseMode.CURSOR, input.mouseMode.value)
+    assertFalse(input.pointerCaptureEnabled.value)
+    assertFalse(input.systemPointerCaptureActive.value)
+    assertTrue(input.cursorVisible.value)
+    assertTrue(input.releaseRequestEpoch.value > releaseBefore)
+    assertTrue(
+      sentBatches.lastOrNull()?.hideCursor == false || sentBatches.isEmpty(),
+    )
+
+    // resetAll and setInputForwardingEnabled(false) must restore normal cursor state
+    input.setPointerCaptureEnabled(true)
+    input.setMouseMode(MouseMode.CROSSHAIR)
+    input.setInputForwardingEnabled(false)
+    assertEquals(MouseMode.CURSOR, input.mouseMode.value)
+    assertFalse(input.pointerCaptureEnabled.value)
+    assertTrue(input.cursorVisible.value)
+
+    input.setInputForwardingEnabled(true)
+    input.setPointerCaptureEnabled(true)
+    input.setMouseMode(MouseMode.CROSSHAIR)
+    input.resetAll("Тестовый сброс")
+    assertEquals(MouseMode.CURSOR, input.mouseMode.value)
+    assertFalse(input.pointerCaptureEnabled.value)
+    assertTrue(input.cursorVisible.value)
+  }
+
+  @Test
+  fun `preferH264InSdp orders 42e0 before 4200 4280 and 640c and balanced default is 6000 kbps`() {
+    val sdp = listOf(
+      "v=0",
+      "m=video 9 UDP/TLS/RTP/SAVPF 96 97 98 99",
+      "c=IN IP4 0.0.0.0",
+      "a=rtpmap:96 H264/90000",
+      "a=fmtp:96 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=640c1f",
+      "a=rtpmap:97 H264/90000",
+      "a=fmtp:97 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42801f",
+      "a=rtpmap:98 H264/90000",
+      "a=fmtp:98 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f",
+      "a=rtpmap:99 H264/90000",
+      "a=fmtp:99 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f",
+    ).joinToString("\r\n")
+
+    val rewritten = WebRtcFactoryHolder.preferH264InSdp(
+      sdp = sdp,
+      targetBitrateKbps = 6000,
+      minBitrateKbps = 2000,
+      lowLatencyMode = true,
+    )
+    val mVideoLine = rewritten.split("\r\n").first { it.startsWith("m=video ") }
+    assertEquals("m=video 9 UDP/TLS/RTP/SAVPF 99 98 97 96", mVideoLine)
+    assertTrue(rewritten.contains("x-google-max-bitrate=6000"))
+    assertTrue(rewritten.contains("b=AS:6000"))
+    assertEquals(6000, StreamConfig().bitrateKbps)
+    assertEquals(6000, StreamConfig.recommendedBalanced().bitrateKbps)
+  }
 }

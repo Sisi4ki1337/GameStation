@@ -54,7 +54,7 @@ data class ClientUiState(
   val categoryFilter: AppCategoryFilter = AppCategoryFilter.ALL,
   val launchFeedback: LaunchFeedback? = null,
   val activeTab: ClientWorkspaceTab = ClientWorkspaceTab.STREAM,
-  val streamConfig: StreamConfig = StreamConfig.recommendedBalanced(),
+  val streamConfig: StreamConfig = StreamConfig(),
   val streamingState: ClientStreamingState = ClientStreamingState.Idle,
   val streamStats: StreamStats = StreamStats(),
   val remoteVideoTrack: VideoTrack? = null,
@@ -65,6 +65,9 @@ data class ClientUiState(
   val inputForwardingEnabled: Boolean = true,
   val pointerCaptureEnabled: Boolean = false,
   val systemPointerCaptureActive: Boolean = false,
+  val cursorVisible: Boolean = true,
+  val captureRequestEpoch: Int = 0,
+  val releaseRequestEpoch: Int = 0,
   val pointerCaptureNotice: String? = null,
   val mouseMode: MouseMode = MouseMode.CURSOR,
   val aimSensitivityX: Float = 1.2f,
@@ -94,20 +97,39 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
   private val categoryFilter = MutableStateFlow(AppCategoryFilter.ALL)
   private val deviceProfile = MutableStateFlow(DeviceProfileProvider.getDeviceProfile(application))
   private val activeTab = MutableStateFlow(ClientWorkspaceTab.STREAM)
-  private val streamConfig = MutableStateFlow(StreamConfig.recommendedBalanced())
+  private val streamConfig = MutableStateFlow(StreamConfig())
   private val isFullscreen = MutableStateFlow(false)
   private val hardwareScalerEnabled = MutableStateFlow(true)
   private val isTouchMappingEditorOpen = MutableStateFlow(false)
   private val compatReport = AndroidCompatibilityChecker.inspect()
+
+  private val cursorEpochBundleFlow = combine(
+    inputManager.cursorVisible,
+    inputManager.captureRequestEpoch,
+    inputManager.releaseRequestEpoch,
+  ) { visible, captureEpoch, releaseEpoch ->
+    CursorEpochBundle(visible, captureEpoch, releaseEpoch)
+  }
 
   private val mouseBundleFlow = combine(
     inputManager.mouseMode,
     inputManager.aimSensitivityX,
     inputManager.aimSensitivityY,
     inputManager.systemPointerCaptureActive,
-    hardwareScalerEnabled,
-  ) { mode, sensX, sensY, sysCapture, hwScaler ->
-    MouseUiBundle(mode, sensX, sensY, sysCapture, hwScaler)
+    combine(hardwareScalerEnabled, cursorEpochBundleFlow) { hwScaler, cursorBundle ->
+      hwScaler to cursorBundle
+    },
+  ) { mode, sensX, sensY, sysCapture, (hwScaler, cursorBundle) ->
+    MouseUiBundle(
+      mouseMode = mode,
+      aimSensitivityX = sensX,
+      aimSensitivityY = sensY,
+      systemPointerCaptureActive = sysCapture,
+      hardwareScalerEnabled = hwScaler,
+      cursorVisible = cursorBundle.cursorVisible,
+      captureRequestEpoch = cursorBundle.captureRequestEpoch,
+      releaseRequestEpoch = cursorBundle.releaseRequestEpoch,
+    )
   }
 
   private val inputFlow = combine(
@@ -136,6 +158,9 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
       forwardingEnabled = core.forwardingEnabled,
       pointerCaptureEnabled = core.pointerCaptureEnabled,
       systemPointerCaptureActive = extra.mouseBundle.systemPointerCaptureActive,
+      cursorVisible = extra.mouseBundle.cursorVisible,
+      captureRequestEpoch = extra.mouseBundle.captureRequestEpoch,
+      releaseRequestEpoch = extra.mouseBundle.releaseRequestEpoch,
       pointerCaptureNotice = extra.notice,
       mouseMode = extra.mouseBundle.mouseMode,
       aimSensitivityX = extra.mouseBundle.aimSensitivityX,
@@ -148,12 +173,21 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
     )
   }
 
+  private data class CursorEpochBundle(
+    val cursorVisible: Boolean,
+    val captureRequestEpoch: Int,
+    val releaseRequestEpoch: Int,
+  )
+
   private data class MouseUiBundle(
     val mouseMode: MouseMode,
     val aimSensitivityX: Float,
     val aimSensitivityY: Float,
     val systemPointerCaptureActive: Boolean,
     val hardwareScalerEnabled: Boolean,
+    val cursorVisible: Boolean,
+    val captureRequestEpoch: Int,
+    val releaseRequestEpoch: Int,
   )
 
   private data class InputExtraBundle(
@@ -178,6 +212,9 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
     val forwardingEnabled: Boolean,
     val pointerCaptureEnabled: Boolean,
     val systemPointerCaptureActive: Boolean,
+    val cursorVisible: Boolean,
+    val captureRequestEpoch: Int,
+    val releaseRequestEpoch: Int,
     val pointerCaptureNotice: String?,
     val mouseMode: MouseMode,
     val aimSensitivityX: Float,
@@ -311,6 +348,9 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
       inputForwardingEnabled = inputUi.forwardingEnabled,
       pointerCaptureEnabled = inputUi.pointerCaptureEnabled,
       systemPointerCaptureActive = inputUi.systemPointerCaptureActive,
+      cursorVisible = inputUi.cursorVisible,
+      captureRequestEpoch = inputUi.captureRequestEpoch,
+      releaseRequestEpoch = inputUi.releaseRequestEpoch,
       pointerCaptureNotice = inputUi.pointerCaptureNotice,
       mouseMode = inputUi.mouseMode,
       aimSensitivityX = inputUi.aimSensitivityX,
@@ -472,10 +512,6 @@ class ClientViewModel(application: Application) : AndroidViewModel(application) 
 
   fun updateHardwareScalerEnabled(enabled: Boolean) {
     hardwareScalerEnabled.value = enabled
-  }
-
-  fun onVideoFrameDelivered() {
-    streamingManager.onVideoFrameDelivered()
   }
 
   fun onRenderResolutionChanged(videoWidth: Int, videoHeight: Int, viewWidth: Int, viewHeight: Int) {

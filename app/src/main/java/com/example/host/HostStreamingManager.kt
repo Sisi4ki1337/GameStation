@@ -60,7 +60,7 @@ class HostStreamingManager(
 
   private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-  private val _config = MutableStateFlow(StreamConfig.recommendedBalanced())
+  private val _config = MutableStateFlow(StreamConfig())
   val config: StateFlow<StreamConfig> = _config.asStateFlow()
 
   private val _streamingState = MutableStateFlow<HostStreamingState>(HostStreamingState.Idle)
@@ -77,7 +77,7 @@ class HostStreamingManager(
   private var videoSource: VideoSource? = null
   private var localVideoTrack: VideoTrack? = null
 
-  private var effectiveConfig: StreamConfig = StreamConfig.recommendedBalanced()
+  private var effectiveConfig: StreamConfig = StreamConfig()
   private var captureWidth: Int = 1280
   private var captureHeight: Int = 720
   private var statsJob: Job? = null
@@ -649,13 +649,16 @@ class HostStreamingManager(
       else -> "Не определён"
     }
 
+    val frameBudgetMs = 1000.0 / effectiveConfig.fps.coerceAtLeast(15)
+    val encodeOverloaded = avgEncodeMs != null && avgEncodeMs > frameBudgetMs * 1.15
+
     val (bottleneck, bottleneckDetail) = when {
       limitationReason.equals("cpu", ignoreCase = true) ||
-        (avgEncodeMs != null && avgEncodeMs > 28.0) ||
+        encodeOverloaded ||
         hwClass == false -> {
         val reasonParts = buildList {
           if (limitationReason.equals("cpu", ignoreCase = true)) add("cpu")
-          if (avgEncodeMs != null && avgEncodeMs > 28.0) {
+          if (encodeOverloaded) {
             add(String.format("encode %.1f мс", avgEncodeMs))
           }
           if (hwClass == false) add("SW кодек")
@@ -712,32 +715,40 @@ class HostStreamingManager(
   ) {
     val target = _config.value
     val current = effectiveConfig
-    val encoderLimited = limitationReason.equals("cpu", ignoreCase = true) ||
-      (avgEncodeMs != null && avgEncodeMs > 28.0)
+    val frameBudgetMs = 1000.0 / current.fps.coerceAtLeast(15)
+    val encoderOverloaded = limitationReason.equals("cpu", ignoreCase = true) ||
+      (avgEncodeMs != null && avgEncodeMs > frameBudgetMs * 1.15)
+    val encoderComfortable = !limitationReason.equals("cpu", ignoreCase = true) &&
+      (avgEncodeMs == null || avgEncodeMs < frameBudgetMs * 0.85)
     val networkCongested = lossPercent > 3.5 || lostDelta >= 8 || (rttMs != null && rttMs > 110L) ||
       limitationReason.equals("bandwidth", ignoreCase = true)
-    val congested = encoderLimited || networkCongested
+    val congested = encoderOverloaded || networkCongested
 
     if (congested) {
       congestionStreak++
       healthyStreak = 0
-      if (congestionStreak >= 3) {
+      if (congestionStreak >= 4) {
         congestionStreak = 0
         var updated = current
         var changed = false
-        if (encoderLimited && current.resolution == StreamResolution.FHD_1080P) {
-          updated = updated.copy(resolution = StreamResolution.HD_720P)
+        // Prefer stepping bitrate gently before dropping resolution or FPS unless encoder is CPU-limited at low bitrate.
+        if (current.bitrateKbps > 2200) {
+          val reduced = ((current.bitrateKbps * 85) / 100).coerceAtLeast(1800)
+          updated = updated.copy(bitrateKbps = reduced)
           changed = true
-          adaptiveNote = "Нагрузка кодера: снижено → 720p"
-        } else if (encoderLimited && current.fps > 30) {
+          adaptiveNote = if (encoderOverloaded) {
+            "Нагрузка кодера: битрейт → ${reduced / 1000.0} Мбит/с"
+          } else {
+            "Снижен битрейт → ${reduced / 1000.0} Мбит/с"
+          }
+        } else if (encoderOverloaded && current.fps > 30) {
           updated = updated.copy(fps = 30)
           changed = true
           adaptiveNote = "Нагрузка кодера: снижен FPS → 30"
-        } else if (current.bitrateKbps > 1800) {
-          val reduced = ((current.bitrateKbps * 4) / 5).coerceAtLeast(1500)
-          updated = updated.copy(bitrateKbps = reduced)
+        } else if (encoderOverloaded && current.resolution == StreamResolution.FHD_1080P) {
+          updated = updated.copy(resolution = StreamResolution.HD_720P)
           changed = true
-          adaptiveNote = "Снижен битрейт → ${reduced / 1000.0} Мбит/с"
+          adaptiveNote = "Нагрузка кодера: снижено → 720p"
         } else if (current.fps > 30) {
           updated = updated.copy(fps = 30)
           changed = true
@@ -753,8 +764,7 @@ class HostStreamingManager(
       }
     } else if (lossPercent < 0.8 && (rttMs == null || rttMs < 45L) &&
       !limitationReason.equals("bandwidth", ignoreCase = true) &&
-      !limitationReason.equals("cpu", ignoreCase = true) &&
-      (avgEncodeMs == null || avgEncodeMs < 18.0)
+      encoderComfortable
     ) {
       congestionStreak = 0
       if (current != target) {

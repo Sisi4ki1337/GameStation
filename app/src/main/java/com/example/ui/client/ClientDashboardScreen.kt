@@ -139,7 +139,11 @@ fun ClientDashboardScreen(
       remoteHostInputStatus = uiState.remoteHostInputStatus,
       inputForwardingEnabled = uiState.inputForwardingEnabled,
       pointerCaptureEnabled = uiState.pointerCaptureEnabled,
+      systemPointerCaptureActive = uiState.systemPointerCaptureActive,
       mouseMode = uiState.mouseMode,
+      cursorVisible = uiState.cursorVisible,
+      captureRequestEpoch = uiState.captureRequestEpoch,
+      releaseRequestEpoch = uiState.releaseRequestEpoch,
       aimSensitivityX = uiState.aimSensitivityX,
       aimSensitivityY = uiState.aimSensitivityY,
       hardwareScalerEnabled = uiState.hardwareScalerEnabled,
@@ -150,7 +154,6 @@ fun ClientDashboardScreen(
       onToggleMouseMode = viewModel::toggleMouseMode,
       onAimSensitivityChange = viewModel::setAimSensitivity,
       onToggleHardwareScaler = viewModel::updateHardwareScalerEnabled,
-      onVideoFrameDelivered = viewModel::onVideoFrameDelivered,
       onRenderResolutionChanged = viewModel::onRenderResolutionChanged,
       onSystemPointerCaptureChanged = viewModel::onSystemPointerCaptureChanged,
       onWindowFocusLost = viewModel::onStreamWindowFocusLost,
@@ -198,7 +201,6 @@ fun ClientDashboardScreen(
             onToggleInputForwarding = viewModel::setInputForwardingEnabled,
             onTogglePointerCapture = viewModel::setPointerCaptureEnabled,
             onToggleMouseMode = viewModel::toggleMouseMode,
-            onVideoFrameDelivered = viewModel::onVideoFrameDelivered,
             onRenderResolutionChanged = viewModel::onRenderResolutionChanged,
             onSystemPointerCaptureChanged = viewModel::onSystemPointerCaptureChanged,
             onWindowFocusLost = viewModel::onStreamWindowFocusLost,
@@ -734,7 +736,6 @@ private fun ConnectedClientWorkspace(
   onToggleInputForwarding: (Boolean) -> Unit,
   onTogglePointerCapture: (Boolean) -> Unit,
   onToggleMouseMode: () -> Unit,
-  onVideoFrameDelivered: () -> Unit,
   onRenderResolutionChanged: (Int, Int, Int, Int) -> Unit,
   onSystemPointerCaptureChanged: (Boolean) -> Unit,
   onWindowFocusLost: () -> Unit,
@@ -777,7 +778,6 @@ private fun ConnectedClientWorkspace(
             onBitrateChange = onBitrateChange,
             onLowLatencyChange = onLowLatencyChange,
             onAdaptiveChange = onAdaptiveChange,
-            onVideoFrameDelivered = onVideoFrameDelivered,
             onRenderResolutionChanged = onRenderResolutionChanged,
             onSystemPointerCaptureChanged = onSystemPointerCaptureChanged,
             onWindowFocusLost = onWindowFocusLost,
@@ -926,7 +926,6 @@ private fun ConnectedClientWorkspace(
             onBitrateChange = onBitrateChange,
             onLowLatencyChange = onLowLatencyChange,
             onAdaptiveChange = onAdaptiveChange,
-            onVideoFrameDelivered = onVideoFrameDelivered,
             onRenderResolutionChanged = onRenderResolutionChanged,
             onSystemPointerCaptureChanged = onSystemPointerCaptureChanged,
             onWindowFocusLost = onWindowFocusLost,
@@ -1117,13 +1116,14 @@ private fun ClientInputStatusCard(
           modifier = Modifier.testTag("client_toggle_input"),
         )
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O || uiState.pointerCaptureEnabled) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O || uiState.pointerCaptureEnabled || uiState.systemPointerCaptureActive) {
+          val captureActive = uiState.pointerCaptureEnabled || uiState.systemPointerCaptureActive
           FilterChip(
-            selected = uiState.pointerCaptureEnabled,
-            onClick = { onTogglePointerCapture(!uiState.pointerCaptureEnabled) },
+            selected = captureActive,
+            onClick = { onTogglePointerCapture(!captureActive) },
             label = {
               Text(
-                text = if (uiState.pointerCaptureEnabled) "Освободить мышь (СКМ)" else "Захват курсора (СКМ)",
+                text = if (captureActive) "Освободить мышь (СКМ)" else "Захват курсора (СКМ)",
                 style = MaterialTheme.typography.labelMedium,
               )
             },
@@ -1213,7 +1213,6 @@ private fun ClientVideoStreamCard(
   onBitrateChange: (Int) -> Unit,
   onLowLatencyChange: (Boolean) -> Unit,
   onAdaptiveChange: (Boolean) -> Unit,
-  onVideoFrameDelivered: () -> Unit,
   onRenderResolutionChanged: (Int, Int, Int, Int) -> Unit,
   onSystemPointerCaptureChanged: (Boolean) -> Unit,
   onWindowFocusLost: () -> Unit,
@@ -1274,9 +1273,10 @@ private fun ClientVideoStreamCard(
             eglContext = eglContext,
             enableInputCapture = uiState.inputForwardingEnabled,
             pointerCaptureEnabled = uiState.pointerCaptureEnabled,
-            hideCursor = uiState.pointerCaptureEnabled || uiState.mouseMode == MouseMode.CROSSHAIR,
+            hideCursor = !uiState.cursorVisible,
+            captureRequestEpoch = uiState.captureRequestEpoch,
+            releaseRequestEpoch = uiState.releaseRequestEpoch,
             hardwareScalerEnabled = uiState.hardwareScalerEnabled,
-            onVideoFrameDelivered = onVideoFrameDelivered,
             onRenderResolutionChanged = onRenderResolutionChanged,
             onMotionEvent = onMotionEvent,
             onKeyEvent = onKeyEvent,

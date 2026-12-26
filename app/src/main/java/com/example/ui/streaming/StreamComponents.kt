@@ -3,6 +3,7 @@ package com.example.ui.streaming
 import android.app.Activity
 import android.content.Context
 import android.os.Build
+import android.util.Log
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.PointerIcon
@@ -103,8 +104,6 @@ import com.example.ui.theme.TextSecondary
 import org.webrtc.EglBase
 import org.webrtc.RendererCommon
 import org.webrtc.SurfaceViewRenderer
-import org.webrtc.VideoFrame
-import org.webrtc.VideoSink
 import org.webrtc.VideoTrack
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -484,14 +483,6 @@ private fun StatChip(
   }
 }
 
-private class CountingVideoSink(
-  private val onFrameDelivered: () -> Unit,
-) : VideoSink {
-  override fun onFrame(frame: VideoFrame) {
-    onFrameDelivered()
-  }
-}
-
 private class RemoteInputSurfaceContainer(context: Context) : FrameLayout(context) {
   var onMotionEvent: ((MotionEvent, Int, Int) -> Boolean)? = null
   var onKeyDispatch: ((KeyEvent) -> Boolean)? = null
@@ -499,8 +490,15 @@ private class RemoteInputSurfaceContainer(context: Context) : FrameLayout(contex
   var onWindowFocusLost: (() -> Unit)? = null
   var wantPointerCapture: Boolean = false
   var enableInputCapture: Boolean = false
+  var shouldHideCursor: Boolean = false
   var renderer: SurfaceViewRenderer? = null
   var lastHwScalerEnabled: Boolean? = null
+  var lastCaptureEpochHandled: Int = 0
+  var lastReleaseEpochHandled: Int = 0
+  private var lastCursorHiddenApplied: Boolean? = null
+  private var lastVideoW: Int = 0
+  private var lastVideoH: Int = 0
+  private var pendingCaptureRunnable: Runnable? = null
 
   init {
     isFocusable = true
@@ -508,7 +506,15 @@ private class RemoteInputSurfaceContainer(context: Context) : FrameLayout(contex
     descendantFocusability = FOCUS_BEFORE_DESCENDANTS
   }
 
-  fun applyCursorVisibility(hidden: Boolean) {
+  fun cancelPendingCaptureRequest() {
+    pendingCaptureRunnable?.let { removeCallbacks(it) }
+    pendingCaptureRunnable = null
+  }
+
+  fun applyCursorVisibility(hidden: Boolean, force: Boolean = false) {
+    shouldHideCursor = hidden
+    if (!force && lastCursorHiddenApplied == hidden) return
+    lastCursorHiddenApplied = hidden
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
       val icon = if (hidden) {
         PointerIcon.getSystemIcon(context, PointerIcon.TYPE_NULL)
@@ -517,24 +523,78 @@ private class RemoteInputSurfaceContainer(context: Context) : FrameLayout(contex
       }
       pointerIcon = icon
       renderer?.pointerIcon = icon
+      runCatching {
+        Log.d(
+          "GameStationInput",
+          "surfaceCursorApplied | cursorVisible=${!hidden} | pointerCaptured=${if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) hasPointerCapture() else false} | wantCapture=$wantPointerCapture | touchInputEnabled=$enableInputCapture",
+        )
+      }
     }
   }
 
-  fun syncPointerCaptureRequest() {
+  fun requestUserPointerCapture() {
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
-    post {
-      if (!isAttachedToWindow) return@post
-      if (enableInputCapture && wantPointerCapture) {
-        if (hasWindowFocus()) {
-          requestFocus()
-          if (!hasPointerCapture()) {
-            runCatching { requestPointerCapture() }
-          }
+    cancelPendingCaptureRequest()
+    val task = Runnable {
+      pendingCaptureRunnable = null
+      if (!isAttachedToWindow || !enableInputCapture || !wantPointerCapture) return@Runnable
+      if (hasWindowFocus()) {
+        requestFocus()
+        if (!hasPointerCapture()) {
+          runCatching { requestPointerCapture() }
         }
-      } else if (hasPointerCapture()) {
-        runCatching { releasePointerCapture() }
       }
     }
+    pendingCaptureRunnable = task
+    post(task)
+  }
+
+  fun forceReleaseSystemPointerCapture() {
+    cancelPendingCaptureRequest()
+    wantPointerCapture = false
+    applyCursorVisibility(hidden = false, force = true)
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+      runCatching {
+        // Release from container, child renderer, or whichever focused view holds OS capture.
+        if (hasPointerCapture()) {
+          releasePointerCapture()
+        }
+        renderer?.let { r ->
+          if (r.hasPointerCapture()) r.releasePointerCapture()
+        }
+        findFocus()?.let { focused ->
+          if (focused.hasPointerCapture()) focused.releasePointerCapture()
+        }
+      }
+      runCatching {
+        Log.d(
+          "GameStationInput",
+          "surfaceForceRelease | pointerCaptured=${hasPointerCapture()} | cursorVisible=true | touchInputEnabled=$enableInputCapture",
+        )
+      }
+    }
+  }
+
+  fun notifyVideoResolution(displayW: Int, displayH: Int, callback: ((Int, Int, Int, Int) -> Unit)?) {
+    val changed = displayW > 0 && displayH > 0 && (displayW != lastVideoW || displayH != lastVideoH)
+    if (changed) {
+      lastVideoW = displayW
+      lastVideoH = displayH
+      post {
+        requestLayout()
+        callback?.invoke(displayW, displayH, width, height)
+      }
+    }
+  }
+
+  override fun onResolvePointerIcon(event: MotionEvent, pointerIndex: Int): PointerIcon? {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+      if (enableInputCapture && shouldHideCursor) {
+        return PointerIcon.getSystemIcon(context, PointerIcon.TYPE_NULL)
+      }
+      return PointerIcon.getSystemIcon(context, PointerIcon.TYPE_ARROW)
+    }
+    return super.onResolvePointerIcon(event, pointerIndex)
   }
 
   override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
@@ -564,9 +624,6 @@ private class RemoteInputSurfaceContainer(context: Context) : FrameLayout(contex
   override fun onTouchEvent(event: MotionEvent): Boolean {
     if (event.actionMasked == MotionEvent.ACTION_DOWN) {
       requestFocus()
-      if (enableInputCapture && wantPointerCapture) {
-        syncPointerCaptureRequest()
-      }
     }
     if (onMotionEvent?.invoke(event, width, height) == true) {
       return true
@@ -583,18 +640,30 @@ private class RemoteInputSurfaceContainer(context: Context) : FrameLayout(contex
 
   override fun onPointerCaptureChange(hasCapture: Boolean) {
     super.onPointerCaptureChange(hasCapture)
-    applyCursorVisibility(hasCapture || wantPointerCapture)
+    if (hasCapture && !wantPointerCapture) {
+      // Never remain captured if user did not request / already released capture.
+      forceReleaseSystemPointerCapture()
+      onSystemPointerCaptureChanged?.invoke(false)
+      return
+    }
+    applyCursorVisibility(hidden = hasCapture && shouldHideCursor, force = true)
     onSystemPointerCaptureChanged?.invoke(hasCapture)
   }
 
   override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
     super.onWindowFocusChanged(hasWindowFocus)
     if (!hasWindowFocus) {
-      applyCursorVisibility(false)
+      cancelPendingCaptureRequest()
+      applyCursorVisibility(hidden = false, force = true)
       onWindowFocusLost?.invoke()
-    } else if (enableInputCapture && wantPointerCapture) {
-      syncPointerCaptureRequest()
     }
+    // Never auto re-capture on focus regain without an explicit user capture command.
+  }
+
+  override fun onDetachedFromWindow() {
+    cancelPendingCaptureRequest()
+    applyCursorVisibility(hidden = false, force = true)
+    super.onDetachedFromWindow()
   }
 
   override fun dispatchKeyEvent(event: KeyEvent): Boolean {
@@ -613,8 +682,9 @@ fun WebRtcVideoSurface(
   enableInputCapture: Boolean = false,
   pointerCaptureEnabled: Boolean = false,
   hideCursor: Boolean = pointerCaptureEnabled,
+  captureRequestEpoch: Int = 0,
+  releaseRequestEpoch: Int = 0,
   hardwareScalerEnabled: Boolean = true,
-  onVideoFrameDelivered: (() -> Unit)? = null,
   onRenderResolutionChanged: ((videoW: Int, videoH: Int, viewW: Int, viewH: Int) -> Unit)? = null,
   onMotionEvent: ((MotionEvent, Int, Int) -> Boolean)? = null,
   onKeyEvent: ((KeyEvent) -> Boolean)? = null,
@@ -622,51 +692,59 @@ fun WebRtcVideoSurface(
   onWindowFocusLost: (() -> Unit)? = null,
 ) {
   val containerRef = remember { mutableStateOf<RemoteInputSurfaceContainer?>(null) }
-  val countingSink = remember(onVideoFrameDelivered) {
-    if (onVideoFrameDelivered != null) CountingVideoSink(onVideoFrameDelivered) else null
-  }
 
-  DisposableEffect(videoTrack, containerRef.value, countingSink) {
+  DisposableEffect(videoTrack, containerRef.value) {
     val renderer = containerRef.value?.renderer
     if (renderer != null && videoTrack != null) {
       runCatching { videoTrack.addSink(renderer) }
-    }
-    if (countingSink != null && videoTrack != null) {
-      runCatching { videoTrack.addSink(countingSink) }
     }
     onDispose {
       if (renderer != null && videoTrack != null) {
         runCatching { videoTrack.removeSink(renderer) }
       }
-      if (countingSink != null && videoTrack != null) {
-        runCatching { videoTrack.removeSink(countingSink) }
-      }
     }
   }
 
-  DisposableEffect(pointerCaptureEnabled, enableInputCapture, hideCursor, containerRef.value) {
+  DisposableEffect(
+    pointerCaptureEnabled,
+    enableInputCapture,
+    hideCursor,
+    captureRequestEpoch,
+    releaseRequestEpoch,
+    containerRef.value,
+  ) {
     val view = containerRef.value
     if (view != null) {
       view.enableInputCapture = enableInputCapture
-      view.wantPointerCapture = pointerCaptureEnabled
-      view.applyCursorVisibility(enableInputCapture && hideCursor)
-      view.syncPointerCaptureRequest()
+      view.wantPointerCapture = enableInputCapture && pointerCaptureEnabled
+      val targetHidden = enableInputCapture && hideCursor
+      if (releaseRequestEpoch != view.lastReleaseEpochHandled || !enableInputCapture || !pointerCaptureEnabled) {
+        view.lastReleaseEpochHandled = releaseRequestEpoch
+        view.cancelPendingCaptureRequest()
+        if (!pointerCaptureEnabled || !enableInputCapture) {
+          view.forceReleaseSystemPointerCapture()
+        }
+        view.applyCursorVisibility(hidden = targetHidden, force = true)
+      } else {
+        view.applyCursorVisibility(hidden = targetHidden)
+      }
+      if (enableInputCapture && pointerCaptureEnabled && captureRequestEpoch != view.lastCaptureEpochHandled) {
+        view.lastCaptureEpochHandled = captureRequestEpoch
+        view.requestUserPointerCapture()
+      }
     }
     onDispose {
-      if (view != null) {
-        view.wantPointerCapture = false
-        view.applyCursorVisibility(false)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && view.hasPointerCapture()) {
-          runCatching { view.releasePointerCapture() }
-        }
-      }
+      // Do not auto re-capture on disposal; force-release only when leaving composition or turning off capture
     }
   }
 
   DisposableEffect(Unit) {
     onDispose {
-      containerRef.value?.renderer?.let { renderer ->
-        runCatching { renderer.release() }
+      containerRef.value?.let { view ->
+        view.forceReleaseSystemPointerCapture()
+        view.renderer?.let { renderer ->
+          runCatching { renderer.release() }
+        }
       }
       containerRef.value = null
     }
@@ -679,18 +757,13 @@ fun WebRtcVideoSurface(
         init(
           eglContext,
           object : RendererCommon.RendererEvents {
-            override fun onFirstFrameRendered() {
-              post { requestLayout() }
-            }
+            override fun onFirstFrameRendered() = Unit
 
             override fun onFrameResolutionChanged(videoWidth: Int, videoHeight: Int, rotation: Int) {
               val isRotated = rotation == 90 || rotation == 270
               val displayW = if (isRotated) videoHeight else videoWidth
               val displayH = if (isRotated) videoWidth else videoHeight
-              post {
-                requestLayout()
-                onRenderResolutionChanged?.invoke(displayW, displayH, width, height)
-              }
+              container.notifyVideoResolution(displayW, displayH, onRenderResolutionChanged)
             }
           },
         )
@@ -702,6 +775,8 @@ fun WebRtcVideoSurface(
       container = RemoteInputSurfaceContainer(ctx).apply {
         renderer = surfaceRenderer
         lastHwScalerEnabled = hardwareScalerEnabled
+        lastCaptureEpochHandled = captureRequestEpoch
+        lastReleaseEpochHandled = releaseRequestEpoch
         addView(
           surfaceRenderer,
           FrameLayout.LayoutParams(
@@ -710,12 +785,12 @@ fun WebRtcVideoSurface(
           ),
         )
         this.enableInputCapture = enableInputCapture
-        this.wantPointerCapture = pointerCaptureEnabled
+        this.wantPointerCapture = enableInputCapture && pointerCaptureEnabled
         this.onMotionEvent = if (enableInputCapture) onMotionEvent else null
         this.onKeyDispatch = if (enableInputCapture) onKeyEvent else null
         this.onSystemPointerCaptureChanged = onSystemPointerCaptureChanged
         this.onWindowFocusLost = onWindowFocusLost
-        applyCursorVisibility(enableInputCapture && hideCursor)
+        applyCursorVisibility(hidden = enableInputCapture && hideCursor, force = true)
         if (enableInputCapture) {
           requestFocus()
         }
@@ -725,7 +800,7 @@ fun WebRtcVideoSurface(
     },
     update = { container ->
       container.enableInputCapture = enableInputCapture
-      container.wantPointerCapture = pointerCaptureEnabled
+      container.wantPointerCapture = enableInputCapture && pointerCaptureEnabled
       container.onMotionEvent = if (enableInputCapture) onMotionEvent else null
       container.onKeyDispatch = if (enableInputCapture) onKeyEvent else null
       container.onSystemPointerCaptureChanged = onSystemPointerCaptureChanged
@@ -737,7 +812,7 @@ fun WebRtcVideoSurface(
           container.renderer?.requestLayout()
         }
       }
-      container.applyCursorVisibility(enableInputCapture && hideCursor)
+      container.applyCursorVisibility(hidden = enableInputCapture && hideCursor)
       if (containerRef.value !== container) {
         containerRef.value = container
       }
@@ -1082,7 +1157,11 @@ fun FullscreenStreamOverlay(
   remoteHostInputStatus: RemoteHostInputStatus = RemoteHostInputStatus(),
   inputForwardingEnabled: Boolean = true,
   pointerCaptureEnabled: Boolean = false,
+  systemPointerCaptureActive: Boolean = false,
   mouseMode: MouseMode = MouseMode.CURSOR,
+  cursorVisible: Boolean = !pointerCaptureEnabled && mouseMode != MouseMode.CROSSHAIR,
+  captureRequestEpoch: Int = 0,
+  releaseRequestEpoch: Int = 0,
   aimSensitivityX: Float = 1.2f,
   aimSensitivityY: Float = 1.2f,
   hardwareScalerEnabled: Boolean = true,
@@ -1093,7 +1172,6 @@ fun FullscreenStreamOverlay(
   onToggleMouseMode: () -> Unit = {},
   onAimSensitivityChange: (Float, Float) -> Unit = { _, _ -> },
   onToggleHardwareScaler: (Boolean) -> Unit = {},
-  onVideoFrameDelivered: (() -> Unit)? = null,
   onRenderResolutionChanged: ((videoW: Int, videoH: Int, viewW: Int, viewH: Int) -> Unit)? = null,
   onSystemPointerCaptureChanged: (Boolean) -> Unit = {},
   onWindowFocusLost: () -> Unit = {},
@@ -1145,9 +1223,10 @@ fun FullscreenStreamOverlay(
       eglContext = eglContext,
       enableInputCapture = inputForwardingEnabled,
       pointerCaptureEnabled = pointerCaptureEnabled,
-      hideCursor = pointerCaptureEnabled || mouseMode == MouseMode.CROSSHAIR,
+      hideCursor = !cursorVisible,
+      captureRequestEpoch = captureRequestEpoch,
+      releaseRequestEpoch = releaseRequestEpoch,
       hardwareScalerEnabled = hardwareScalerEnabled,
-      onVideoFrameDelivered = onVideoFrameDelivered,
       onRenderResolutionChanged = onRenderResolutionChanged,
       onMotionEvent = onMotionEvent,
       onKeyEvent = onKeyEvent,
@@ -1167,8 +1246,8 @@ fun FullscreenStreamOverlay(
       CrosshairOverlay(modifier = Modifier.align(Alignment.Center))
     }
 
-    // Prominent on-screen emergency release pill while mouse is captured
-    if (pointerCaptureEnabled) {
+    // Prominent on-screen emergency release pill while mouse is captured (logical or OS)
+    if (pointerCaptureEnabled || systemPointerCaptureActive) {
       Surface(
         color = CrimsonContainer.copy(alpha = 0.90f),
         shape = RoundedCornerShape(10.dp),

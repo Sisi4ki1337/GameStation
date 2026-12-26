@@ -45,7 +45,7 @@ data class StreamConfig(
     fun recommendedBalanced(): StreamConfig = StreamConfig(
       resolution = StreamResolution.HD_720P,
       fps = 30,
-      bitrateKbps = 4500,
+      bitrateKbps = 6000,
       lowLatencyMode = true,
       adaptiveQuality = true,
     )

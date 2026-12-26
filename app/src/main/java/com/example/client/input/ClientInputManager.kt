@@ -4,6 +4,7 @@ import android.content.Context
 import android.hardware.input.InputManager
 import android.os.Build
 import android.os.SystemClock
+import android.util.Log
 import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
@@ -71,6 +72,15 @@ class ClientInputManager(context: Context) {
   private val _systemPointerCaptureActive = MutableStateFlow(false)
   val systemPointerCaptureActive: StateFlow<Boolean> = _systemPointerCaptureActive.asStateFlow()
 
+  private val _cursorVisible = MutableStateFlow(true)
+  val cursorVisible: StateFlow<Boolean> = _cursorVisible.asStateFlow()
+
+  private val _captureRequestEpoch = MutableStateFlow(0)
+  val captureRequestEpoch: StateFlow<Int> = _captureRequestEpoch.asStateFlow()
+
+  private val _releaseRequestEpoch = MutableStateFlow(0)
+  val releaseRequestEpoch: StateFlow<Int> = _releaseRequestEpoch.asStateFlow()
+
   private val _pointerCaptureNotice = MutableStateFlow<String?>(null)
   val pointerCaptureNotice: StateFlow<String?> = _pointerCaptureNotice.asStateFlow()
 
@@ -103,6 +113,24 @@ class ClientInputManager(context: Context) {
   private var deviceListenerRegistered: Boolean = false
   private var currentClockMs: () -> Long = {
     runCatching { SystemClock.uptimeMillis() }.getOrElse { System.currentTimeMillis() }
+  }
+
+  private fun syncCursorVisibilityLocked() {
+    val shouldBeVisible = !_pointerCaptureEnabled.value && _mouseMode.value != MouseMode.CROSSHAIR
+    _cursorVisible.value = shouldBeVisible
+  }
+
+  private fun logInputState(event: String) {
+    val activeModeLabel = when {
+      _pointerCaptureEnabled.value -> "CAPTURED/${_mouseMode.value.name}"
+      else -> _mouseMode.value.name
+    }
+    runCatching {
+      Log.d(
+        TAG,
+        "event=$event | pointerCaptured=${_pointerCaptureEnabled.value} (sys=$hasSystemPointerCapture) | cursorVisible=${_cursorVisible.value} | activeInputMode=$activeModeLabel | touchInputEnabled=${_inputForwardingEnabled.value}",
+      )
+    }
   }
 
   internal fun setClockForTests(clock: () -> Long) {
@@ -141,8 +169,12 @@ class ClientInputManager(context: Context) {
   fun setInputForwardingEnabled(enabled: Boolean) {
     _inputForwardingEnabled.value = enabled
     if (!enabled) {
+      _mouseMode.value = MouseMode.CURSOR
       emergencyReleasePointerCapture("Передача ввода выключена на CLIENT")
       resetAll("Передача ввода выключена на CLIENT")
+    } else {
+      syncCursorVisibilityLocked()
+      logInputState("setInputForwardingEnabled(true)")
     }
   }
 
@@ -150,9 +182,18 @@ class ClientInputManager(context: Context) {
     val wasEnabled = _pointerCaptureEnabled.value
     if (wasEnabled == enabled) {
       if (!enabled) {
+        // Always force OS release + cursor restoration even if logical flag was already false.
         hasSystemPointerCapture = false
         _systemPointerCaptureActive.value = false
+        _releaseRequestEpoch.value += 1
         releaseMouseButtonsAndCamera(reason ?: "Захват мыши снят")
+        syncCursorVisibilityLocked()
+        logInputState("forceReleasePointerCapture(alreadyFalse)")
+      } else {
+        // Explicit repeated user tap to capture re-requests capture cleanly
+        _captureRequestEpoch.value += 1
+        syncCursorVisibilityLocked()
+        logInputState("reRequestPointerCapture")
       }
       return
     }
@@ -163,23 +204,37 @@ class ClientInputManager(context: Context) {
     )
     pendingRelDx = 0f
     pendingRelDy = 0f
-    if (!enabled) {
+    if (enabled) {
+      _pointerCaptureEnabled.value = true
+      _captureRequestEpoch.value += 1
+    } else {
+      _pointerCaptureEnabled.value = false
       hasSystemPointerCapture = false
       _systemPointerCaptureActive.value = false
+      _releaseRequestEpoch.value += 1
     }
-    _pointerCaptureEnabled.value = enabled
+    syncCursorVisibilityLocked()
     _pointerCaptureNotice.value = reason ?: if (enabled) {
       "Мышь захвачена (СКМ — освободить)"
     } else {
       "Мышь освобождена"
     }
+    logInputState(if (enabled) "pointerCaptureEnabled(true)" else "pointerCaptureEnabled(false)")
   }
 
   fun setMouseMode(mode: MouseMode) {
     val previous = _mouseMode.value
-    if (previous == mode) return
     pendingRelDx = 0f
     pendingRelDy = 0f
+    if (previous == mode) {
+      if (mode == MouseMode.CURSOR && _pointerCaptureEnabled.value) {
+        setPointerCaptureEnabled(false, "Режим «Курсор»: мышь освобождена")
+      } else {
+        syncCursorVisibilityLocked()
+        logInputState("setMouseMode(same=${mode.name})")
+      }
+      return
+    }
     if (previous == MouseMode.CROSSHAIR && mode == MouseMode.CURSOR) {
       val camUps = touchEvaluator.releaseCamera()
       if (camUps.isNotEmpty()) {
@@ -187,20 +242,32 @@ class ClientInputManager(context: Context) {
           TouchSlotsBatchDto(
             seq = tracker.nextSequence(),
             slots = camUps,
-            hideCursor = _pointerCaptureEnabled.value,
+            hideCursor = false,
           ),
         )
       }
       refreshHeldCount()
     }
     _mouseMode.value = mode
-    if (mode == MouseMode.CROSSHAIR) {
+    if (mode == MouseMode.CURSOR) {
+      // Returning to normal cursor mode MUST release pointer capture and restore visible system cursor
+      if (_pointerCaptureEnabled.value || hasSystemPointerCapture) {
+        _pointerCaptureEnabled.value = false
+        hasSystemPointerCapture = false
+        _systemPointerCaptureActive.value = false
+        _releaseRequestEpoch.value += 1
+      } else {
+        _releaseRequestEpoch.value += 1
+      }
+      syncCursorVisibilityLocked()
+      _pointerCaptureNotice.value = "Режим «Курсор»: свободное движение указателя"
+    } else {
       lastNormX = 0.5f
       lastNormY = 0.5f
+      syncCursorVisibilityLocked()
       _pointerCaptureNotice.value = "Режим «Прицел»: мышь вращает камеру без границ экрана"
-    } else {
-      _pointerCaptureNotice.value = "Режим «Курсор»: свободное движение указателя"
     }
+    logInputState("setMouseMode($previous->${mode.name})")
   }
 
   fun toggleMouseMode(): MouseMode {
@@ -234,35 +301,44 @@ class ClientInputManager(context: Context) {
     if (hasCapture) {
       if (_pointerCaptureEnabled.value) {
         _pointerCaptureNotice.value = "Системный захват мыши активен (СКМ — освободить)"
+      } else {
+        // OS still held capture when user did NOT want it -> force immediate release!
+        _releaseRequestEpoch.value += 1
+        _pointerCaptureNotice.value = "Освобождение системного захвата мыши…"
       }
-    } else if (hadSystem && _pointerCaptureEnabled.value) {
-      // Only auto-disable logical capture when OS genuinely held and then revoked capture.
-      // On Android 16 a synchronous focus race may report false before capture is granted.
+    } else if (_pointerCaptureEnabled.value && hadSystem) {
+      // OS genuinely held and then revoked capture (e.g. Escape or system gesture)
       setPointerCaptureEnabled(false, "Система освободила захват мыши")
+      return
     } else if (_pointerCaptureEnabled.value) {
-      _pointerCaptureNotice.value = "Ожидание системного захвата (коснитесь видео, СКМ — выход)"
+      _pointerCaptureNotice.value = "Захват мыши ожидает системного подтверждения (СКМ — выход)"
     }
+    syncCursorVisibilityLocked()
+    logInputState("onSystemPointerCaptureChanged($hasCapture, hadSystem=$hadSystem)")
   }
 
   fun onWindowFocusLost() {
-    if (_pointerCaptureEnabled.value) {
+    if (_pointerCaptureEnabled.value || hasSystemPointerCapture) {
       emergencyReleasePointerCapture("Потеря фокуса окна")
     }
     resetAll("Потеря фокуса окна")
   }
 
   fun emergencyReleasePointerCapture(reason: String) {
-    val hadCapture = _pointerCaptureEnabled.value
+    val hadCapture = _pointerCaptureEnabled.value || hasSystemPointerCapture
     _pointerCaptureEnabled.value = false
     hasSystemPointerCapture = false
     _systemPointerCaptureActive.value = false
+    _releaseRequestEpoch.value += 1
     middleButtonDownForToggle = false
     pendingRelDx = 0f
     pendingRelDy = 0f
     releaseMouseButtonsAndCamera(reason)
+    syncCursorVisibilityLocked()
     if (hadCapture) {
       _pointerCaptureNotice.value = "Мышь освобождена: $reason"
     }
+    logInputState("emergencyReleasePointerCapture($reason)")
   }
 
   fun updateRemoteHostStatus(status: RemoteHostInputStatus) {
@@ -507,10 +583,12 @@ class ClientInputManager(context: Context) {
   }
 
   fun resetAll(reason: String = "Сброс состояний ввода") {
-    val hadCapture = _pointerCaptureEnabled.value
+    val hadCapture = _pointerCaptureEnabled.value || hasSystemPointerCapture
     _pointerCaptureEnabled.value = false
+    _mouseMode.value = MouseMode.CURSOR
     hasSystemPointerCapture = false
     _systemPointerCaptureActive.value = false
+    _releaseRequestEpoch.value += 1
     middleButtonDownForToggle = false
     pendingRelDx = 0f
     pendingRelDy = 0f
@@ -519,6 +597,7 @@ class ClientInputManager(context: Context) {
     tracker.resetAll()
     lastButtonStateMask = 0
     refreshHeldCount()
+    syncCursorVisibilityLocked()
     if (touchUps.isNotEmpty()) {
       transportDelegate?.sendTouchSlots(
         TouchSlotsBatchDto(
@@ -533,6 +612,7 @@ class ClientInputManager(context: Context) {
     if (hadCapture) {
       _pointerCaptureNotice.value = "Мышь освобождена: $reason"
     }
+    logInputState("resetAll($reason)")
   }
 
   private fun consumeMiddleButtonPress() {
@@ -784,5 +864,9 @@ class ClientInputManager(context: Context) {
       mouseNames = mice.distinct(),
       keyboardNames = keyboards.distinct(),
     )
+  }
+
+  companion object {
+    private const val TAG = "GameStationInput"
   }
 }
